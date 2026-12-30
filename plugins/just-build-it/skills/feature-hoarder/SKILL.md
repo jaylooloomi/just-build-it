@@ -21,11 +21,13 @@ description: 定時囤貨機。當使用者說「我不想上班」「幫我囤�
 
 - 子代理 `scope-finalizer`、`candidate-picker`、`catalog-reporter` 是 Claude Code 子代理；Codex 等環境改用平行 agent 功能把 `agents/*.md` 當指示交給它，沒有子代理就自己另開獨立步驟照做並在 CATALOG.md 註明。
 - 指令：Claude Code `/just-build-it:build`、`/just-build-it:stop`；Codex `$build`、`$stop`。
-- 腳本都在 `${CLAUDE_PLUGIN_ROOT}/scripts/`，下文簡寫為 `scripts/`。
+- 腳本都在 `${CLAUDE_PLUGIN_ROOT}/scripts/`，下文簡寫為 `scripts/`。啟用後請用外掛腳本的實際絕對路徑，展開變數後再送出指令；不支援 heredoc、變數展開、任意包裝或未列入允許清單的命令。
 
 ## 執行順序
 
 ### Step 0 — 開分支、立旗標
+
+若舊版 ACTIVE 還在或快照不符，先停止自動化，由使用者在外部終端核對分支、HEAD、工作樹和控制檔，備份整個 .hoard-pipeline 到專案外。仍有有效快照時先還原匹配的控制檔並正常收工；確認是沒有快照的舊工作階段才移走舊目錄，重新執行 Step 0、前檢與複核，不要直接重跑 start。
 
 ```bash
 git status --porcelain | grep -q . && git stash push -m "hoard pre-stash"
@@ -33,13 +35,12 @@ BASE=$(git branch --show-current)
 git checkout -b hoard/$(date +%Y-%m-%d)
 rm -rf .hoard-pipeline && mkdir -p .hoard-pipeline
 echo "$BASE" > .hoard-pipeline/BASE
-touch .hoard-pipeline/ACTIVE
 HOURS=<來自 /build 參數，預設 8>
 date +%s > .hoard-pipeline/START
 echo $(( $(date +%s) + HOURS * 3600 )) > .hoard-pipeline/DEADLINE
 ```
 
-- DEADLINE 是 hook 判斷打包與收工的唯一依據，寫錯整晚不會停。
+- DEADLINE 是 hook 判斷打包與收工的唯一依據，寫錯整晚不會停。先完成 Step 1 的 FROZEN 與範圍設定，再建立 ACTIVE；ACTIVE 存在卻缺少或無法讀取 FROZEN 時，寫入防線會拒絕操作。
 - 整晚只在 `hoard/*` 分支。禁 merge / rebase / reset --hard / --force；push 只在收工時推到這條分支。
 
 ### Step 1 — 先理解專案，再執行前檢查
@@ -67,7 +68,7 @@ preflight 會寫出三個檔：`preflight.json`（數字）、`FROZEN`（扇入�
 
 把定稿寫到 `.hoard-pipeline/SCOPE.md`，交給 `just-build-it:scope-finalizer` 子代理複核（它只檢查：FROZEN 是否涵蓋對外介面、功能落點是否在範圍內、TEST_CMD 是否真的能跑）。`VERDICT: ISSUES` 就照它的指出修。
 
-建立 `features/flags.json`（`{}`）和 `CATALOG.md` 骨架（格式見 Step 6）。commit：`chore(hoard): scope + preflight`。
+建立 `features/flags.json`（`{}`）和 `CATALOG.md` 骨架（格式見 Step 6）。commit：`chore(hoard): scope + preflight`。確認 FROZEN 已定稿後執行 `python3 scripts/session_policy.py start`，從此 hook 接管。
 
 ### Step 2 — 建最小可掛載點（只做一次）
 
@@ -77,7 +78,7 @@ preflight 會寫出三個檔：`preflight.json`（數字）、`FROZEN`（扇入�
 - 掛載：依型態選一個（路由表註冊 / 指令註冊 / 事件 hook / 遊戲物件註冊 / middleware 串），功能透過它進入，核心不知道功能存在。
 - 總開關面板：能顯示所有功能與開關狀態的最小介面（web 就是 `/features` 頁；CLI 就是 `--features` 列表；遊戲就是 debug menu）。這是使用者隔天「試一下」的入口。
 
-掛載點做完跑測試，commit：`feat(hoard): mount point + flag registry`。之後把掛載點檔案加進 FROZEN。
+掛載點只能加在 FROZEN 外的擴充點；若必須修改已凍結檔案，改選其他掛載方式，做不到就停止並報告。掛載點做完跑測試與 `core_check.sh`，commit：`feat(hoard): mount point + flag registry`。之後執行 `python3 scripts/session_policy.py mount <掛載點相對路徑...>`，由腳本加進 FROZEN。CORE_BASE 是掛載完成時的固定 commit，只在這一步設定一次；後續核心檢查對它比較，BASE 保留作為整批變更的審閱／MR 基準。
 
 ### Step 2b — 收尾車道：先做完既有 TODO，再囤新功能
 
@@ -87,7 +88,7 @@ preflight 會寫出三個檔：`preflight.json`（數字）、`FROZEN`（扇入�
 |---|---|---|
 | 來源 | 競品痛點 | SCOPE 第 2b 節：TODO/FIXME/HACK、失敗測試、skip/xfail 測試 |
 | 落點 | `features/<NN-slug>/` | 原地修 |
-| 可刪 | `rm -r` 目錄 | `git revert <commit>` 後測試仍綠 |
+| 可刪 | `rm -r features/01-xxx`（代入本次新建的目錄） | 以檔案工具逐檔還原本次變更，另建提交後測試仍綠 |
 | 核心 | 不碰 | **一樣不碰**：TODO 在 FROZEN 內 → 不做，列進 CATALOG「需要你決定的事」附位置 |
 
 做法：
@@ -117,7 +118,7 @@ git log --since=30.days --oneline > .hoard-pipeline/recent-commits.md
 
 - 採用它的 PICK。你唯一可覆寫的方向是往下跳（違反 FROZEN／規模）。
 - 單一功能 ≤ 5 檔、≤ 300 行淨增；超過就切片，只做第一片。
-- `PICK: none` → 回 Step 3 重新調研；連續兩輪 none → touch STOP 要求收工。
+- `PICK: none` → 回 Step 3 重新調研；連續兩輪 none → `touch .hoard-pipeline/STOP` 要求收工。
 
 ### Step 5 — 實作一個功能（三條紀律＋三題檢查）
 
@@ -131,14 +132,13 @@ git log --since=30.days --oneline > .hoard-pipeline/recent-commits.md
 
 ```bash
 bash scripts/core_check.sh                                  # Q1 核心有沒有被動？
-python3 - <<'PY'                                             # Q2 flag 關閉時全綠？（預設就是關閉）
-import json;print(json.load(open('features/flags.json')))
-PY
-bash -c "$(cat .hoard-pipeline/TEST_CMD)"                    #    完整測試，必須全綠
+cat features/flags.json                                    # Q2 逐項確認 flag 都是 false
+python3 scripts/session_policy.py test                    #    完整測試，必須全綠
 bash scripts/removability_check.sh <範圍>/features/<NN-slug>   # Q3 刪掉會不會壞？
 ```
 
-- 三題任一失敗 → 修；重試 3 次仍失敗 → `git checkout -- . && git clean -fd <功能目錄>` revert 掉，候選標 `[DROPPED]` 寫一行原因，進下一個。**不留半成品，不做 `[WIP-FAILED]`。**
+- 三題任一失敗 → 修；重試 3 次仍失敗 → 以 `git diff` 核對本次變更，使用檔案工具逐檔還原自己的修改，只刪除本次新建且未提交的功能目錄；無法分辨來源就停止並回報，候選標 `[DROPPED]` 寫一行原因，進下一個。**不留半成品，不做 `[WIP-FAILED]`。**
+- 核心檢查的 `CORE-ERROR`、可刪檢查的 `REMOVABILITY-ERROR` 都是未能驗證，不是通過；先修正設定或環境再重跑。`removability_check.sh` 會在獨立 worktree 對目前已追蹤與未追蹤的原始碼快照移除功能／flag 並測試，不搬動原始工作目錄；預設測試逾時 600 秒，可用 `HOARD_TEST_TIMEOUT` 調整。它不是執行任意測試程式的安全沙箱。
 - 也要跑一次 flag 開啟的測試（臨時把 flag 改 true 跑功能自己的測試，跑完改回 false）。
 - commit：`feat(hoard/NN-slug): <一句話>`。一功能一 commit，不混。
 - commit 後立刻更新 CATALOG.md，然後回 Step 4 取下一個。**不停。**
@@ -149,13 +149,10 @@ bash scripts/removability_check.sh <範圍>/features/<NN-slug>   # Q3 刪掉會�
 
 hook 宣布收工後：
 
-0. 寫 TIMING：
-   ```bash
-   python3 -c "import time;P='.hoard-pipeline/';s=int(open(P+'START').read());d=int(open(P+'DEADLINE').read());e=int(time.time());f=lambda t:time.strftime('%Y-%m-%d %H:%M',time.localtime(t));h=lambda x:f'{x//3600}h{x%3600//60:02d}m';open(P+'TIMING','w').write(f'開始 {f(s)}｜結束 {f(e)}｜實際 {h(e-s)}／預定 {h(d-s)}\n')"
-   ```
-1. 用 TEST_CMD 再跑一次完整測試寫 `TESTS-END.md`；跑 `core_check.sh`；印 `git log --oneline $BASE..HEAD`、`git diff $BASE --name-only`。
+0. 用 date +%s 和 START、DEADLINE 計算起訖與實際／預定時間，以檔案工具寫入 .hoard-pipeline/TIMING。
+1. 用 `python3 scripts/session_policy.py test` 再跑一次完整測試寫 `TESTS-END.md`；跑 `core_check.sh`；先以 `cat .hoard-pipeline/BASE` 讀取 SHA，再代入 `git log --oneline <BASE_SHA>..HEAD`、`git diff <BASE_SHA> --name-only`。
 2. 補完 CATALOG.md；commit `docs(hoard): catalog`；`git push -u origin hoard/<date>`。
-3. `touch .hoard-pipeline/DONE && rm .hoard-pipeline/ACTIVE`。
+3. `python3 scripts/session_policy.py finish`。
 4. 呼叫 `just-build-it:catalog-reporter`，把回傳的報告原樣貼出，然後停止。
 
 ```markdown
@@ -164,7 +161,7 @@ hook 宣布收工後：
 模式：whole / module(<範圍>) / plugin ｜ 分支 hoard/<date> 基於 <BASE> ｜ 功能數 N ｜ 全部 flag 預設關閉
 怎麼試：<總開關面板的開法，一行>
 
-## 收尾（既有 TODO／失敗測試，原地修；可刪 = git revert）
+## 收尾（既有 TODO／失敗測試，原地修；可刪 = 逐檔還原並另建提交）
 | # | 位置 | 做了什麼 | commit | revert 後全綠 |
 |---|---|---|---|---|
 

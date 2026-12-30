@@ -3,21 +3,18 @@
 # Copyright (c) 2026 Arthur Wang
 """PreToolUse(Bash) guard for hoarding sessions.
 
-Checks only what will actually execute: heredoc bodies and quoted strings are
-ignored, and each rule looks at the command words it is about (git, rm, npm …)
-rather than the whole command line. Falls back to whole-string matching only
-when the command cannot be parsed.
+Allow only modeled commands and explicit test runners. This is not a sandbox: arbitrary programs
+and interpreter bodies still require the post-operation core check.
 Exit 2 + stderr = block. Exit 0 = allow.
 """
-import json, os, re, shlex, subprocess, sys
+import json, os, re, shlex, sys
+from session_policy import active
+from path_policy import PathPolicy, PolicyError, project_root, event_cwd, run_guard, native_path
 
-PROTECTED = re.compile(
-    r'(\.gitlab-ci\.yml|\.github/workflows|(^|/)[Mm]igrations?/|appsettings[^/\s]*\.json'
-    r'|(^|/)\.env|web\.config|app\.config|\.csproj$|(^|/)package\.json$|requirements[^/\s]*\.txt'
-    r'|Directory\.Packages\.props)')
-
+SCRIPTS = os.path.dirname(os.path.realpath(__file__))
 ROOT = None
 CMD = ''
+POLICY = None
 
 def log_block(root, rule, detail):
     """Append every blocked attempt to .hoard-pipeline/blocked.log — written by the hook, not the model."""
@@ -31,121 +28,218 @@ def log_block(root, rule, detail):
 
 def deny(msg):
     if ROOT: log_block(ROOT, msg, CMD)
-    sys.stderr.write(f"囤貨防線阻擋：{msg}。囤貨模式不允許此動作；改用其他方式，或記錄到 CATALOG.md「需要你決定的事」。\n")
+    script = os.path.join(SCRIPTS, 'session_policy.py').replace(os.sep, '/')
+    sys.stderr.write(f'囤貨防線阻擋：{msg}。請改用檔案工具、git grep 或 python3 "{script}" test。\n')
     sys.exit(2)
 
-def strip_heredocs(cmd):
-    out, lines, i = [], cmd.split('\n'), 0
-    while i < len(lines):
-        line = lines[i]; out.append(line)
-        m = re.search(r"<<-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1", line)
-        if m:
-            tag = m.group(2); i += 1
-            while i < len(lines) and lines[i].strip() != tag:
+def mark_redirections(cmd):
+    """Keep the distinction between syntax `>` and quoted text `'>'`."""
+    out, quote, escaped, i = [], None, False, 0
+    while i < len(cmd):
+        char = cmd[i]
+        if escaped:
+            out.append(char); escaped = False
+        elif char == '\\' and quote != "'":
+            out.append(char); escaped = True
+        elif quote:
+            out.append(char)
+            if char == quote: quote = None
+        elif char in "'\"":
+            quote = char; out.append(char)
+        elif char in '*?[{':
+            deny('Quote literal patterns to avoid shell expansion')
+        elif char == '>':
+            fd = re.match(r'>&(\d+|-)', cmd[i:])
+            if fd:
+                out.append(" __JBI_OUT__ '&" + fd.group(1) + "' ")
+                i += len(fd.group(0)) - 1
                 i += 1
+                continue
+            append = i + 1 < len(cmd) and cmd[i + 1] == '>'
+            out.append(' __JBI_APPEND__ ' if append else ' __JBI_OUT__ ')
+            if append: i += 1
+        else:
+            out.append(char)
         i += 1
-    return '\n'.join(out)
+    return ''.join(out)
+
 
 def segments(cmd):
-    lex = shlex.shlex(strip_heredocs(cmd), posix=True, punctuation_chars=';&|<>()')
+    if any(token in cmd for token in ('<<', '$', '>|', '<>', '`', '<(', '>(', '__JBI_', '\\' + '\n')):
+        deny('Unsupported shell expansion or heredoc')
+    lex = shlex.shlex(mark_redirections(cmd), posix=True, punctuation_chars=';&|<>()\n')
     lex.whitespace_split = True
+    lex.whitespace = ' \t\r'
     lex.commenters = ''
     seg = []
     for tok in lex:
-        if tok in (';', '&&', '||', '|', '&', '(', ')', '\n') or set(tok) <= set(';&|()'):
+        if tok in (';', '&&', '||', '|', '&', '(', ')', '\n') or set(tok) <= set(';&|()\n'):
             if seg: yield seg
             seg = []
+            for char in tok:
+                if char in '()': yield [char]
         else:
             seg.append(tok)
     if seg: yield seg
 
-def unwrap(seg):
-    # drop env assignments and wrappers: FOO=1 sudo env time nohup …
-    while seg and (re.match(r'^[A-Za-z_][A-Za-z0-9_]*=', seg[0]) or seg[0] in ('sudo', 'env', 'time', 'nohup', 'command', 'exec')):
-        seg = seg[1:]
-    return seg
+def executable_name(path):
+    # Git Bash may invoke the same utility through an absolute Windows path
+    # or its explicit .exe filename. Neither form changes the policy.
+    name = path.replace('\\', '/').rsplit('/', 1)[-1].casefold()
+    return name[:-4] if name.endswith('.exe') else name
 
-def git_sub(seg):
-    i = 1
-    while i < len(seg) and seg[i].startswith('-'):
-        i += 2 if seg[i] in ('-C', '-c') else 1
-    return (seg[i], seg[i + 1:]) if i < len(seg) else (None, [])
 
-def check_segment(seg):
-    seg = unwrap(seg)
-    if not seg: return
-    w = os.path.basename(seg[0])
+def operands(args, value_options=()):
+    """Skip options and their values, retaining file operands."""
+    result, i, literal = [], 0, False
+    while i < len(args):
+        arg = args[i]
+        if arg == '--' and not literal:
+            literal = True
+        elif not literal and arg in value_options:
+            i += 1
+        elif literal or not arg.startswith('-'):
+            result.append(arg)
+        i += 1
+    return result
 
+
+def check_target(target, cwd, recursive=False):
+    if target in ('/dev/null', '/dev/stdout', '/dev/stderr') or re.fullmatch(r'&\d+', target):
+        return
+    try:
+        reason = POLICY.check_write(target, cwd=cwd, recursive=recursive)
+    except (PolicyError, OSError, ValueError) as error:
+        deny(str(error))
+    if reason:
+        deny(reason)
+
+
+def check_segment(seg, cwd):
+
+    # Redirection belongs to the surrounding shell, before a cd or wrapper.
+    for i, arg in enumerate(seg):
+        if arg in ('__JBI_OUT__', '__JBI_APPEND__'):
+            if i + 1 >= len(seg): deny('缺少 shell 寫入目標')
+            check_target(seg[i + 1], cwd)
+    # Strip redirection tokens before interpreting command operands.
+    clean, i = [], 0
+    while i < len(seg):
+        if seg[i] in ('__JBI_OUT__', '__JBI_APPEND__'):
+            i += 2
+        else:
+            clean.append(seg[i]); i += 1
+    seg = clean
+    if not seg: return cwd
+    w = executable_name(seg[0])
+    if '/' in seg[0] or '\\' in seg[0]:
+        deny('Expected a command on the trusted PATH')
+    if w == 'command' and seg[1:2] in (['-v'], ['-V']):
+        return cwd
+    if w in ('find', 'rg'):
+        # Positive option lists exclude actions, preprocessors, compressed search
+        # and output-file switches, including abbreviated and clustered forms.
+        allowed = ({'-name', '-iname', '-type', '-path', '-maxdepth', '-mindepth', '-print', '-print0'}
+                   if w == 'find' else
+                   {'-n', '-i', '-l', '-F', '-g', '--files', '--hidden', '--glob', '--line-number', '--'})
+        if any(arg.startswith('-') and arg not in allowed for arg in seg[1:]):
+            deny('Unsupported search option')
+        return cwd
+    if w == 'pytest' or (w in ('python', 'python3') and seg[1:3] == ['-m', 'pytest']):
+        args = seg[1:] if w == 'pytest' else seg[3:]
+        if any(arg.startswith('@') or (arg.startswith('-') and arg not in ('-q', '-v', '-x', '-k'))
+               for arg in args):
+            deny('Use the pinned test command for custom options')
+        return cwd
+    if w in ('python', 'python3', 'bash') and len(seg) >= 2:
+        candidate = native_path(seg[1])
+        if not cwd and not os.path.isabs(candidate): deny('Missing script cwd')
+        script = os.path.abspath(os.path.join(cwd or ROOT, candidate))
+        if os.path.normcase(os.path.dirname(script)) == os.path.normcase(SCRIPTS):
+            name = os.path.basename(script)
+            if w == 'bash' and name in ('core_check.sh', 'removability_check.sh'):
+                return cwd
+            if w != 'bash' and name == 'session_policy.py' and seg[2:3] in (['mount'], ['test'], ['finish']):
+                return cwd
+    if w not in ('git', 'cat', 'echo', 'printf', 'ls', 'pwd', 'date', 'head', 'tail',
+                 'grep', 'wc', 'sort', 'tee', 'touch', 'rm', 'rmdir', 'unlink', 'mkdir',
+                 'cp', 'mv', 'truncate'):
+        deny('Unsupported command: ' + w)
+    if w == 'sort' and any(arg.startswith('-') for arg in seg[1:]):
+        deny('Unsupported sort options')
     if w == 'git':
-        sub, args = git_sub(seg)
+        sub, args = seg[1] if len(seg) > 1 else None, seg[2:]
+        if sub not in ('push', 'status', 'log', 'diff', 'show', 'rev-parse', 'add', 'commit',
+                       'ls-files', 'branch', 'grep'):
+            deny('Unsupported git operation')
+        if any(arg.startswith(('--output', '--exec', '--open-files-in-pager', '-O')) for arg in args):
+            deny('Unsupported git output or executable option')
+        if sub == 'branch' and any(arg not in ('--show-current', '--list', '-l', '-a', '-r', '-v', '-vv')
+                                   for arg in args):
+            deny('Use git branch --show-current or git branch --list')
+        if sub == 'commit' and any(arg.startswith('--') and arg not in ('--', '--message', '--all', '--verbose')
+                                   for arg in args):
+            deny('Use git commit -m with a new message')
         if sub == 'push':
             flags = [a for a in args if a.startswith('-')]
             pos = [a for a in args if not a.startswith('-')]
-            if any(f in ('--force', '-f', '--force-with-lease', '--delete', '-d', '--mirror', '--all', '--tags') or f.startswith('--force') for f in flags):
+            if any(f not in ('-u', '--set-upstream') for f in flags):
                 deny("git push 帶 force/delete/mirror")
             if len(pos) != 2 or ':' in pos[1] or not pos[1].startswith('hoard/'):
                 deny("git push 只允許 `git push [-u] <remote> hoard/<…>`")
-        elif sub in ('merge', 'rebase'):
-            deny(f"git {sub}")
-        elif sub == 'reset' and '--hard' in args:
-            deny("git reset --hard")
-        elif sub in ('checkout', 'switch') and args and args[-1] in ('main', 'master', 'develop') and not any(a in ('-b', '-c', '--create') for a in args):
-            deny("切換到主分支")
-
     elif w == 'rm':
         flags = ''.join(a[1:] for a in seg[1:] if a.startswith('-') and not a.startswith('--'))
         if ('r' in flags or 'R' in flags or '--recursive' in seg) and ('f' in flags or '--force' in seg):
             deny("rm -rf")
 
-    elif (w == 'dotnet' and seg[1:3] == ['add', 'package']) \
-      or (w in ('npm', 'pnpm', 'yarn', 'bun') and len(seg) > 2 and seg[1] in ('install', 'i', 'add') and any(not a.startswith('-') for a in seg[2:])) \
-      or (w in ('pip', 'pip3') and len(seg) > 1 and seg[1] == 'install') \
-      or (w == 'nuget' and len(seg) > 1 and seg[1] == 'install'):
-        deny("新增第三方套件")
+    targets, recursive = [], False
+    if w in ('tee', 'truncate', 'touch', 'rm', 'rmdir', 'unlink', 'mkdir'):
+        targets = operands(seg[1:])
+        recursive = w in ('rm', 'rmdir')
+    elif w in ('mv', 'cp'):
+        if len(seg) != 3 or any(arg.startswith('-') for arg in seg[1:]):
+            deny('Expected a simple source and destination')
+        source, destination = seg[1:]
+        targets = [destination, os.path.join(destination, os.path.basename(source))]
+        if w == 'mv':
+            targets.append(source)
+        recursive = True
+    for target in targets:
+        check_target(target, cwd, recursive)
+    return cwd
 
-    targets = []
-    if w == 'sed' and any(a == '-i' or a.startswith('-i') for a in seg[1:]):
-        targets = [a for a in seg[1:] if not a.startswith('-')][1:]
-    elif w in ('tee', 'mv', 'cp', 'truncate'):
-        targets = [a for a in seg[1:] if not a.startswith('-')]
-        if w in ('mv', 'cp'): targets = targets[-1:]
-    for i, a in enumerate(seg):
-        if a in ('>', '>>') and i + 1 < len(seg):
-            targets.append(seg[i + 1])
-    for t in targets:
-        if PROTECTED.search(t):
-            deny(f"透過 shell 修改禁改清單中的檔案（{t}）")
 
-def fallback(cmd):
-    # unparseable → conservative whole-string check (old behaviour)
-    if re.search(r'git\s+push', cmd) and not re.search(r'git\s+push(\s+(-u|--set-upstream))?\s+[\w.-]+\s+hoard/[\w./-]+\s*$', cmd):
-        deny("git push（命令無法解析，保守阻擋）")
-    if re.search(r'git\s+(merge|rebase)|reset\s+--hard|rm\s+-[A-Za-z]*(rf|fr)', cmd):
-        deny("危險指令（命令無法解析，保守阻擋）")
+def check_command(cmd, cwd):
+    try:
+        parsed = list(segments(cmd))
+    except ValueError:
+        deny('shell 指令無法解析，無法驗證凍結邊界')
+    for seg in parsed:
+        check_segment(seg, cwd)
+
 
 def main():
-    root = os.environ.get('CLAUDE_PROJECT_DIR')
-    if not root:
-        try:
-            root = subprocess.run(['git', 'rev-parse', '--show-toplevel'], capture_output=True, text=True, timeout=5).stdout.strip()
-        except Exception:
-            root = ''
-    root = root or os.getcwd()
-    if not os.path.isfile(os.path.join(root, '.hoard-pipeline', 'ACTIVE')):
-        return
+    root = project_root()
     try:
-        cmd = json.load(sys.stdin).get('tool_input', {}).get('command', '')
-    except Exception:
-        return
-    if not cmd: return
-    global ROOT, CMD
+        if not active(root):
+            return
+    except (ValueError, OSError) as error:
+        deny(str(error))
+    try:
+        event = json.load(sys.stdin)
+        ti = event.get('tool_input', {})
+        cmd = ti.get('command', '')
+        if not isinstance(cmd, str): raise ValueError('command must be a string')
+    except (ValueError, TypeError, AttributeError):
+        deny('無法解析工具輸入')
+    global ROOT, CMD, POLICY
     ROOT, CMD = root, cmd
     try:
-        segs = list(segments(cmd))
-    except ValueError:
-        fallback(cmd); return
-    for s in segs:
-        check_segment(s)
+        POLICY = PathPolicy(root)
+    except (PolicyError, OSError, ValueError) as error:
+        deny(str(error))
+    cwd = event_cwd(event, root)
+    check_command(cmd, cwd)
 
 if __name__ == '__main__':
-    main()
+    run_guard(main)

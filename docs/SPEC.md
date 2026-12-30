@@ -92,8 +92,8 @@
 
 **Step 0 開工**
 - 輸入：hours、scope
-- 動作：stash 未提交變更；記錄 BASE；`checkout -b hoard/<date>`；清空並建立 `.hoard-pipeline/`；寫 START、DEADLINE；touch ACTIVE
-- 輸出：`.hoard-pipeline/{BASE,START,DEADLINE,ACTIVE}`
+- 動作：stash 未提交變更；記錄 BASE；`checkout -b hoard/<date>`；清空並建立 `.hoard-pipeline/`；寫 START、DEADLINE
+- 輸出：`.hoard-pipeline/{BASE,START,DEADLINE}`（ACTIVE 在 Step 1d 完成後才建立）
 - 離開：DEADLINE 已寫（hook 依此運作）
 - 執行者：模型
 
@@ -126,13 +126,13 @@
 
 **Step 1d 邊界複核**
 - 動作：`scope-finalizer` 六項檢查（模式一致、FROZEN 涵蓋介面、落點在範圍、TEST_CMD 可跑、FROZEN 無 glob）
-- 輸出：`VERDICT: OK | ISSUES`
+- 輸出：`VERDICT: OK | ISSUES`；通過後以 `session_policy.py start` 建立 ACTIVE，將 BASE 固定為 SHA；把 ACTIVE、BASE、CORE_BASE、FROZEN、DONE、TEST_CMD 的內容與有無存到使用者目錄下 `~/.just-build-it/sessions/`。啟用後不接受控制檔直接寫入，兩道防護與核心檢查都比對快照。未知命令、heredoc 和動態展開預設拒絕。
 - 失敗：ISSUES → 修 SCOPE/FROZEN 後重跑
 - 執行者：小模型
 
 **Step 2 掛載點**
-- 動作：`isEnabled(slug)` 讀 `features/flags.json`；掛載機制（路由/指令/事件/遊戲物件/middleware，依技術棧選一）；總開關面板；跑測試；commit；掛載點檔案加入 FROZEN
-- 約束：只新增註冊點，不改既有行為；本步是整晚唯一碰核心的一次
+- 動作：`isEnabled(slug)` 讀 `features/flags.json`；掛載機制（路由/指令/事件/遊戲物件/middleware，依技術棧選一）；總開關面板；跑測試與 core_check；commit；`session_policy.py mount 路徑...` 驗證 HEAD、索引與工作樹，記錄該 commit SHA 到 CORE_BASE 並將掛載點檔案加入 FROZEN
+- 約束：只在既有 FROZEN 外新增註冊點，不改既有行為；CORE_BASE 只設定一次，之後不得隨功能 commit 更新
 - 輸出：`features/flags.json`（`{}`）、`CATALOG.md` 骨架、commit `feat(hoard): mount point + flag registry`
 - 執行者：模型
 
@@ -167,17 +167,19 @@
 
 | 題 | 指令 | 通過條件 |
 |---|---|---|
-| Q1 核心沒動？ | `core_check.sh` | `git diff BASE --name-only` ∩ FROZEN = ∅ |
-| Q2 flag 關閉全綠？ | `bash -c "$(cat TEST_CMD)"` | 完整測試 exit 0 |
+| Q1 核心沒動？ | `core_check.sh` | 對固定 CORE_BASE（掛載前用 BASE）分別檢查 HEAD、索引、工作樹與新檔；與 FROZEN 無交集，目錄不論有無尾斜線都包括子檔，且所有 Git／設定檢查成功 |
+| Q2 flag 關閉全綠？ | `python3 scripts/session_policy.py test` | 完整測試 exit 0 |
 | Q2′ flag 開啟功能測試綠？ | 臨時改 true 跑功能測試後改回 | exit 0 |
-| Q3 刪掉不壞？ | `removability_check.sh <dir>` | 搬走目錄＋移除 flag → 測試 exit 0 → 搬回 |
+| Q3 刪掉不壞？ | `removability_check.sh <dir>` | 獨立 worktree 的目前原始碼快照移除目錄與 flag → 限時測試 exit 0 → 清理成功；不搬動原始功能與 flag |
 
-- 失敗：修；3 次仍失敗 → `git checkout -- . && git clean -fd <dir>`，候選標 `[DROPPED]`
+- 失敗：修；3 次仍失敗 → 先用 `git diff` 核對，再用檔案工具逐檔還原本次修改，只移除本次新增的功能，候選標 `[DROPPED]`
 - 通過：commit `feat(hoard/NN-slug): <一句話>`；更新 CATALOG；回 Step 4
+- 下次有效的可移除性檢查開始時，依同一 Git common directory 的記錄回收強制中斷的快照。若 Git 登記已移除，仍須有相符的獨立所有權記錄、同一暫存根目錄、可獨占的 owner.lock，且父目錄只剩這個鎖檔，才能移除。中斷早於登記、舊版缺少記錄、鎖仍使用中、路徑或內容不符時保留供人工核對，不按名稱批次清理。
+- 檢查 exit code：0 通過、1 核心違規／測試失敗、2 設定／Git／逾時／清理等驗證錯誤。HOARD_TEST_TIMEOUT 預設 600 秒；本機依賴可能共用，測試指令不是安全沙箱內的程式。
 - 執行者：腳本
 
 **迴圈控制（Stop hook，每回合）**
-- 若 `DONE` 存在或無 `ACTIVE` → exit 0（不干擾）
+- 先執行 session_policy.py verify；僅確認無快照與 ACTIVE 時回 1，Stop 才視為未啟用。Git 根目錄查詢失敗或快照不符回 2，Stop 也要阻擋
 - 若 `STOP` 存在 / now ≥ DEADLINE / turns ≥ MAX → 寫 STATE=finishing，exit 2 並送收工指示
 - 若 remain ≤ max(total×10%, 15min) → STATE=packaging，exit 2 並送打包指示
 - 否則 STATE=hoarding，exit 2 並送繼續指示；每 5 回合先跑 `coupling_audit.py`，有互引則附警告
@@ -189,7 +191,7 @@
 - 執行者：模型
 
 **Step 7 收工**（STATE=finishing）
-- 動作：寫 TIMING；完整測試 → `TESTS-END.md`；`core_check.sh`；`git log BASE..HEAD`、`git diff BASE --name-only`；補完 CATALOG；commit `docs(hoard): catalog`；`git push -u origin hoard/<date>`；touch DONE、rm ACTIVE；`catalog-reporter` 產生報告並原樣貼出
+- 動作：寫 TIMING；完整測試 → `TESTS-END.md`；`core_check.sh`；讀取 BASE 後代入 `git log <BASE_SHA>..HEAD`、`git diff <BASE_SHA> --name-only`；補完 CATALOG；commit `docs(hoard): catalog`；`git push -u origin hoard/<date>`；執行 `session_policy.py finish`；`catalog-reporter` 產生報告並原樣貼出
 - 輸出：`CATALOG.md`、遠端分支、報告
 - 執行者：模型＋腳本＋小模型
 
@@ -201,14 +203,14 @@
 
 | 檔 | 寫入者 | 用途 |
 |---|---|---|
-| ACTIVE / DONE / STOP | 模型 / 模型 / 人或模型 | 狀態旗標 |
-| BASE / START / DEADLINE / STATE / turns | 模型 / hook | 計時與狀態 |
+| ACTIVE / DONE / STOP | session_policy.py / session_policy.py / 人或模型 | 狀態旗標 |
+| BASE / CORE_BASE / START / DEADLINE / STATE / turns | session_policy.py / hook | 審閱基準／固定掛載點 commit／計時與狀態 |
 | preflight.json / FROZEN / SCOPE.draft.md | preflight.py | 量測結果 |
 | SCOPE.md / TEST_CMD | 模型 | 定稿邊界 |
 | candidates.md / recent-commits.md | 模型 | 調研 |
 | TESTS-START.md / TESTS-END.md / test-audit.md | 模型 / test_audit.py | 測試對照 |
 | coupling-warn.md | coupling_audit.py | 互引警告 |
-| blocked.log | guards | 被擋動作 |
+| blocked.log | guards | 被擋動作，僅守門程式可追加 |
 | removability-<slug>.log | removability_check.sh | 可刪檢查記錄 |
 | cards/ | 模型 | 截圖/輸出 |
 | TIMING | 模型 | 時間統計 |
@@ -217,8 +219,8 @@
 
 | 類別 | 規則 |
 |---|---|
-| Git | 僅 `hoard/*`；禁 merge/rebase/reset --hard/--force/切主分支；push 僅至 hoard/* |
-| 核心凍結 | FROZEN 內路徑禁寫（Step 2 例外，完成即凍結） |
+| Git | 僅 `hoard/*`；branch 僅准查詢，禁 amend、merge/rebase/reset --hard/--force/切主分支；push 僅至 hoard/* |
+| 核心凍結 | 以事件頂層 cwd 解析相對寫入，無法確認時拒絕；FROZEN 內路徑禁寫；Step 2 只新增未凍結的掛載點，記錄 CORE_BASE 後也凍結 |
 | 禁改清單 | CI、migration、`appsettings*`/`*.config`/`.env*`、`*.csproj`/`package.json`/lock/`requirements*` |
 | 依賴 | 禁安裝第三方套件 |
 | 規模 | 單功能 ≤5 檔、≤300 行淨增（模型自律，picker 標 SLICE） |
