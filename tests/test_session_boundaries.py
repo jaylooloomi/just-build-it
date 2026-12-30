@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 
@@ -165,3 +166,72 @@ def test_safe_queries_and_filters(live):
                 'rg --pre bash word', 'rg -z word', 'pytest -k x --junitxml=out', 'git stash',
                 'git checkout -- .', 'git clean -fd', 'git branch --list -D demo']:
         assert probe(live, cmd).returncode == 2, cmd
+
+
+@pytest.fixture
+def installed(tmp_path):
+    return shutil.copytree(S, tmp_path / '外掛 路徑' / 'scripts')
+
+
+def script_paths(directory):
+    yield directory.as_posix()
+    if os.name == 'nt':
+        yield str(directory)
+        yield '/' + directory.drive[0].lower() + directory.as_posix()[2:]
+
+
+def installed_guard(live, installed, command):
+    payload = {'cwd': str(live), 'tool_input': {'command': command}}
+    return subprocess.run([sys.executable, installed / 'guard_bash.py'], cwd=live,
+                          input=json.dumps(payload, ensure_ascii=False).encode(), capture_output=True)
+
+
+@pytest.mark.parametrize('command', [
+    'python3 "{path}/session_policy.py" finish',
+    'python3 "{path}/session_policy.py" test',
+    'python3 "{path}/session_policy.py" mount docs',
+    'bash "{path}/core_check.sh"',
+    'bash "{path}/removability_check.sh" features/01-example',
+])
+def test_installed_script_paths(live, installed, command):
+    decoy = shutil.copytree(installed, live / '同名 scripts')
+    for directory, code in [(installed, 0), (decoy, 2)]:
+        for path in script_paths(directory):
+            cmd = command.format(path=path)
+            if os.name == 'nt' and '\\' in path:
+                cmd = cmd.replace(path + '/', path + '\\')
+            result = installed_guard(live, installed, cmd)
+            assert result.returncode == code, (cmd, result.stderr)
+
+
+def test_stop_prints_accepted_finish(live, installed):
+    pipeline = live / '.hoard-pipeline'
+    (pipeline / 'STOP').touch()
+    script = list(script_paths(installed))[-1] + '/hoard-stop.sh'
+    stop = subprocess.run([shutil.which('bash'), script], cwd=live, capture_output=True,
+                          env=dict(os.environ, CLAUDE_PROJECT_DIR=str(live)))
+    assert stop.returncode == 2
+    command = re.search(r'\(4\) (.+?)；', stop.stderr.decode()).group(1)
+    assert command.endswith(' finish')
+    assert installed_guard(live, installed, command).returncode == 0, command
+
+
+def test_denial_prints_accepted_test(live, installed):
+    result = installed_guard(live, installed, 'npm test')
+    assert result.returncode == 2
+    command = re.search(r'python3 .+? test。', result.stderr.decode()).group()[:-1]
+    assert installed_guard(live, installed, command).returncode == 0, command
+
+
+def test_verify_and_stop_fail_closed_on_git_error(live):
+    env = dict(os.environ, GIT_DIR=str(live / 'missing'))
+    env.pop('CLAUDE_PROJECT_DIR', None)
+    for args in ([sys.executable, S / 'session_policy.py', 'verify'],
+                 [shutil.which('bash'), S / 'hoard-stop.sh']):
+        result = subprocess.run(args, cwd=live, env=env, capture_output=True)
+        assert result.returncode == 2, result.stderr
+
+
+def test_verify_reports_inactive_only_without_session(tmp_path, pin_session):
+    git(tmp_path, 'init', '-b', 'main')
+    assert invoke(tmp_path, 'session_policy', 'verify').returncode == 1

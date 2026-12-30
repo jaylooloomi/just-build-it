@@ -9,8 +9,9 @@ Exit 2 + stderr = block. Exit 0 = allow.
 """
 import json, os, re, shlex, sys
 from session_policy import active
-from path_policy import PathPolicy, PolicyError, project_root, event_cwd, run_guard
+from path_policy import PathPolicy, PolicyError, project_root, event_cwd, run_guard, native_path
 
+SCRIPTS = os.path.dirname(os.path.realpath(__file__))
 ROOT = None
 CMD = ''
 POLICY = None
@@ -27,7 +28,8 @@ def log_block(root, rule, detail):
 
 def deny(msg):
     if ROOT: log_block(ROOT, msg, CMD)
-    sys.stderr.write(f"囤貨防線阻擋：{msg}。請改用檔案工具、git grep 或 python3 scripts/session_policy.py test。\n")
+    script = os.path.join(SCRIPTS, 'session_policy.py').replace(os.sep, '/')
+    sys.stderr.write(f'囤貨防線阻擋：{msg}。請改用檔案工具、git grep 或 python3 "{script}" test。\n')
     sys.exit(2)
 
 def mark_redirections(cmd):
@@ -150,10 +152,10 @@ def check_segment(seg, cwd):
             deny('Use the pinned test command for custom options')
         return cwd
     if w in ('python', 'python3', 'bash') and len(seg) >= 2:
-        scripts = os.path.dirname(os.path.realpath(__file__))
-        if not cwd and not os.path.isabs(seg[1]): deny('Missing script cwd')
-        script = os.path.abspath(os.path.join(cwd or ROOT, seg[1]))
-        if os.path.normcase(os.path.dirname(script)) == os.path.normcase(scripts):
+        candidate = native_path(seg[1])
+        if not cwd and not os.path.isabs(candidate): deny('Missing script cwd')
+        script = os.path.abspath(os.path.join(cwd or ROOT, candidate))
+        if os.path.normcase(os.path.dirname(script)) == os.path.normcase(SCRIPTS):
             name = os.path.basename(script)
             if w == 'bash' and name in ('core_check.sh', 'removability_check.sh'):
                 return cwd

@@ -225,7 +225,41 @@ def mark_snapshot(worktree, lease):
     lock_snapshot(lease)
     admin = Path(git(worktree, 'rev-parse', '--absolute-git-dir').decode().strip())
     marker = {'path': str(worktree), 'token': token, 'head': (admin / 'HEAD').read_text().strip()}
+    # Git deletes its per-worktree admin directory on manual unregister. Keep
+    # proof for the parent lease separately so a subsequent run can reclaim it.
+    receipt = admin.parent.parent / ('jbi-lease-' + token + '.json')
+    with receipt.open('x', encoding='utf-8') as stream:
+        json.dump({'parent': str(worktree.parent)}, stream)
     (admin / 'jbi-removal.json').write_text(json.dumps(marker), encoding='utf-8')
+    return receipt
+
+
+def reclaim_leases(common, temp):
+    for receipt in common.glob('jbi-lease-*.json'):
+        try:
+            match = re.fullmatch(r'jbi-lease-([0-9a-f]{64})\.json', receipt.name)
+            if not match or receipt.resolve() != receipt:
+                continue
+            parent = Path(json.loads(receipt.read_text(encoding='utf-8'))['parent'])
+            if (parent.parent != temp or not parent.name.startswith('hoard-removal-')
+                    or parent.resolve() != parent):
+                continue
+            if not parent.exists():
+                receipt.unlink()
+                continue
+            lease = parent / 'owner.lock'
+            if lease.resolve() != lease or list(parent.iterdir()) != [lease]:
+                continue
+            with lease.open('r+b') as stream:
+                lock_snapshot(stream)
+                if stream.read() != match[1].encode('ascii'):
+                    continue
+            lease.unlink()
+            parent.rmdir()
+            receipt.unlink()
+        except (OSError, ValueError, TypeError, KeyError):
+            # Never discard another owner's files or an in-use directory.
+            continue
 
 
 def reclaim_snapshots(root):
@@ -262,6 +296,7 @@ def reclaim_snapshots(root):
         except (CheckError, OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
             # Live owner, incomplete registration or changed identity: leave it alone.
             continue
+    reclaim_leases(registry.parent, temp)
 
 
 def interrupted(signum, _frame):
@@ -272,6 +307,7 @@ def main():
     worktree = None
     temporary = None
     lease = None
+    receipt = None
     root = None
     result = 2
     message = ''
@@ -292,7 +328,7 @@ def main():
         worktree = temporary / 'snapshot'
         git(root, 'worktree', 'add', '--detach', '--quiet', str(worktree), 'HEAD')
         lease = (temporary / 'owner.lock').open('x+b')
-        mark_snapshot(worktree, lease)
+        receipt = mark_snapshot(worktree, lease)
         copy_current(root, worktree, rel)
         link_dependencies(root, worktree)
         target = require_plain_path(worktree, rel)
@@ -324,6 +360,8 @@ def main():
                 if lease is not None:
                     (temporary / 'owner.lock').unlink()
                 temporary.rmdir()
+                if receipt is not None:
+                    receipt.unlink(missing_ok=True)
             except OSError as exc:
                 result = 2
                 message = 'REMOVABILITY-ERROR: temporary directory cleanup failed: ' + str(exc)

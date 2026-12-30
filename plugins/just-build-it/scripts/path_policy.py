@@ -24,15 +24,17 @@ PROTECTED = re.compile(
     r'|requirements[^/]*|Directory\.Packages\.props)$', re.I)
 
 
-def project_root():
+def project_root(*, require_git=False):
     root = os.environ.get('CLAUDE_PROJECT_DIR')
     if root:
-        return os.path.realpath(root)
+        return os.path.realpath(native_path(root))
     try:
         result = subprocess.run(['git', 'rev-parse', '--show-toplevel'],
                                 capture_output=True, encoding="utf-8", timeout=5, check=True)
         return os.path.realpath(result.stdout.strip())
     except subprocess.CalledProcessError:
+        if require_git:
+            raise
         # Outside a project there is no Git root. Never fall back to an
         # unguarded subdirectory when Git failed inside a checkout.
         from pathlib import Path
@@ -42,10 +44,19 @@ def project_root():
         return str(here)
 
 
+def native_path(path):
+    # MSYS reports /c/... to shell hooks, Windows Python expects C:/...
+    if os.name == 'nt' and re.match(r'^/[A-Za-z]/', path):
+        return path[1] + ':' + path[2:]
+    return path
+
+
 def event_cwd(event, root):
     cwd = event.get('cwd')
     if cwd is None:
         return None
+    if isinstance(cwd, str):
+        cwd = native_path(cwd)
     if not isinstance(cwd, str) or not os.path.isabs(cwd) or not os.path.isdir(cwd):
         raise PolicyError('Invalid event cwd')
     cwd = canonical(cwd)
@@ -122,9 +133,7 @@ class PathPolicy:
         # A literal target cannot safely represent shell expansion.
         if re.search(r'[$`*?\[\]{}]', path) or path.startswith('~'):
             raise PolicyError('Cannot resolve shell write target: ' + path)
-        # Git Bash commonly passes /c/... paths to Windows Python.
-        if os.name == 'nt' and re.match(r'^/[A-Za-z]/', path):
-            path = path[1] + ':' + path[2:]
+        path = native_path(path)
         if not cwd and not os.path.isabs(path):
             raise PolicyError('Relative write requires an absolute event cwd')
         base = cwd or self.root

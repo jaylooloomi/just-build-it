@@ -174,11 +174,12 @@
 
 - 失敗：修；3 次仍失敗 → 先用 `git diff` 核對，再用檔案工具逐檔還原本次修改，只移除本次新增的功能，候選標 `[DROPPED]`
 - 通過：commit `feat(hoard/NN-slug): <一句話>`；更新 CATALOG；回 Step 4
+- 下次有效的可移除性檢查開始時，依同一 Git common directory 的記錄回收強制中斷的快照。若 Git 登記已移除，仍須有相符的獨立所有權記錄、同一暫存根目錄、可獨占的 owner.lock，且父目錄只剩這個鎖檔，才能移除。中斷早於登記、舊版缺少記錄、鎖仍使用中、路徑或內容不符時保留供人工核對，不按名稱批次清理。
 - 檢查 exit code：0 通過、1 核心違規／測試失敗、2 設定／Git／逾時／清理等驗證錯誤。HOARD_TEST_TIMEOUT 預設 600 秒；本機依賴可能共用，測試指令不是安全沙箱內的程式。
 - 執行者：腳本
 
 **迴圈控制（Stop hook，每回合）**
-- 先驗證外部快照；不符時 exit 2，無快照且無 ACTIVE 時 exit 0（不干擾）
+- 先執行 session_policy.py verify；僅確認無快照與 ACTIVE 時回 1，Stop 才視為未啟用。Git 根目錄查詢失敗或快照不符回 2，Stop 也要阻擋
 - 若 `STOP` 存在 / now ≥ DEADLINE / turns ≥ MAX → 寫 STATE=finishing，exit 2 並送收工指示
 - 若 remain ≤ max(total×10%, 15min) → STATE=packaging，exit 2 並送打包指示
 - 否則 STATE=hoarding，exit 2 並送繼續指示；每 5 回合先跑 `coupling_audit.py`，有互引則附警告

@@ -100,14 +100,16 @@ if __name__ == '__main__':
     sys.stderr.reconfigure(encoding='utf-8')
     from path_policy import project_root
 
-    root = project_root()
-    if sys.argv[1:] == ['verify']:
-        try:
+    verifying = sys.argv[1:] == ['verify']
+    try:
+        root = project_root(require_git=verifying)
+        if verifying:
             sys.exit(0 if active(root) else 1)
-        except (OSError, ValueError) as error:
-            print(error, file=sys.stderr)
-            sys.exit(2)
-    elif sys.argv[1:] == ['test']:
+    except Exception as error:
+        # Stop reserves 1 exclusively for a confirmed inactive session.
+        print(f'Session verification failed: {error}', file=sys.stderr)
+        sys.exit(2)
+    if sys.argv[1:] == ['test']:
         import shutil
         import subprocess
 

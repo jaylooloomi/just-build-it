@@ -221,7 +221,8 @@ def test_interrupt_preserves_original_and_cleans_worktree(project):
     assert_cleaned(project)
 
 
-def test_next_run_reclaims_only_abandoned_owned_snapshot(project, tmp_path_factory):
+@pytest.mark.parametrize('manual_unregister', [False, True])
+def test_next_run_reclaims_only_abandoned_owned_snapshot(project, tmp_path_factory, manual_unregister):
     temp = tmp_path_factory.mktemp('private')
     env = dict(TMPDIR=str(temp), TEMP=str(temp), TMP=str(temp))
     other = temp / 'hoard-removal-other' / 'snapshot'
@@ -241,10 +242,18 @@ def test_next_run_reclaims_only_abandoned_owned_snapshot(project, tmp_path_facto
         proc.kill()
         proc.wait(timeout=10)
         # Let the orphaned test shell exit and release Windows directory handles.
-        time.sleep(3.2)
+        if os.name == 'nt':
+            time.sleep(3.2)
+        if manual_unregister:
+            git(project, 'worktree', 'remove', '--force', str(abandoned))
+            assert (abandoned.parent / 'owner.lock').is_file()
         result = run(project, **env)
         assert result.returncode == 0, result.stderr
+        assert not abandoned.exists()
+        assert not (abandoned.parent / 'owner.lock').exists()
         assert not abandoned.parent.exists()
+        assert list(temp.glob('hoard-removal-*')) == [other.parent]
+        assert not list((project / '.git').glob('jbi-lease-*.json'))
         assert (other / 'keep.txt').read_bytes() == b'keep'
         assert git(project, 'worktree', 'list', '--porcelain').count(b'worktree ') == 2
     finally:
