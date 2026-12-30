@@ -20,9 +20,9 @@ def git(root, *args):
     return result.stdout
 
 
-def check(root, *, include_head=False):
+def check(root):
     root = Path(root).resolve()
-    top = Path(os.fsdecode(git(root, 'rev-parse', '--show-toplevel')).strip()).resolve()
+    top = Path(git(root, 'rev-parse', '--show-toplevel').decode('utf-8').strip()).resolve()
     if top != root:
         raise ValueError('project root must be the Git worktree root')
     active(root)  # Verify a live session before reading its baseline.
@@ -40,16 +40,15 @@ def check(root, *, include_head=False):
                  baseline + '^{commit}').decode('ascii').strip()
     # No rename collapsing: check both the deleted old name and new name.
     changed = git(root, 'diff', '--name-only', '--no-renames', '-z', commit, '--')
-    if include_head:
-        # A restored index and working tree must not legitimize a dirty mount commit.
-        changed += git(root, 'diff', '--name-only', '--no-renames', '-z', commit, 'HEAD', '--')
+    # HEAD is the version that will be pushed even if both other views were restored.
+    changed += git(root, 'diff', '--name-only', '--no-renames', '-z', commit, 'HEAD', '--')
     # A different staged version can still be committed even when the working
     # file was restored to baseline. Verify the index independently as well.
     changed += git(root, 'diff', '--cached', '--name-only', '--no-renames', '-z', commit, '--')
     changed += git(root, 'ls-files', '--others', '--exclude-standard', '-z', '--')
     hits = []
     for name in sorted(set(changed.split(b'\0')) - {b''}):
-        rel = os.fsdecode(name)
+        rel = name.decode('utf-8')
         # Protected manifests are handled by guards; this gate checks FROZEN.
         if is_frozen(rel.replace('\\', '/'), policy.frozen):
             hits.append(rel)
@@ -70,4 +69,6 @@ def main():
 
 
 if __name__ == '__main__':
+    sys.stdout.reconfigure(encoding='utf-8')
+    sys.stderr.reconfigure(encoding='utf-8')
     sys.exit(main())

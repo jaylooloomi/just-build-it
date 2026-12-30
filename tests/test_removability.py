@@ -219,3 +219,36 @@ def test_interrupt_preserves_original_and_cleans_worktree(project):
             process.communicate()
     assert original_bytes(project) == before
     assert_cleaned(project)
+
+
+def test_next_run_reclaims_only_abandoned_owned_snapshot(project, tmp_path_factory):
+    temp = tmp_path_factory.mktemp('private')
+    env = dict(TMPDIR=str(temp), TEMP=str(temp), TMP=str(temp))
+    other = temp / 'hoard-removal-other' / 'snapshot'
+    git(project, 'worktree', 'add', '--detach', str(other), 'HEAD')
+    (other / 'keep.txt').write_bytes(b'keep')
+    (project / '.hoard-pipeline/TEST_CMD').write_text('sleep 3', encoding='utf-8')
+    proc = subprocess.Popen([sys.executable, SCRIPT, 'features/01-new'], cwd=project,
+                            env=dict(os.environ, **env, CLAUDE_PROJECT_DIR=str(project)),
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        log = project / '.hoard-pipeline/removability-01-new.log'
+        deadline = time.monotonic() + 20
+        while not log.exists() and time.monotonic() < deadline:
+            time.sleep(.05)
+        assert log.exists()
+        abandoned, = [p for p in temp.glob('hoard-removal-*/snapshot') if p != other]
+        proc.kill()
+        proc.wait(timeout=10)
+        # Let the orphaned test shell exit and release Windows directory handles.
+        time.sleep(3.2)
+        result = run(project, **env)
+        assert result.returncode == 0, result.stderr
+        assert not abandoned.parent.exists()
+        assert (other / 'keep.txt').read_bytes() == b'keep'
+        assert git(project, 'worktree', 'list', '--porcelain').count(b'worktree ') == 2
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        git(project, 'worktree', 'remove', '--force', str(other))

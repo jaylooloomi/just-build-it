@@ -167,12 +167,12 @@
 
 | 題 | 指令 | 通過條件 |
 |---|---|---|
-| Q1 核心沒動？ | `core_check.sh` | 對固定 CORE_BASE（掛載前用 BASE）檢查已追蹤變更與新檔；與 FROZEN 無交集，且所有 Git／設定檢查成功 |
-| Q2 flag 關閉全綠？ | `bash -c "$(cat TEST_CMD)"` | 完整測試 exit 0 |
+| Q1 核心沒動？ | `core_check.sh` | 對固定 CORE_BASE（掛載前用 BASE）分別檢查 HEAD、索引、工作樹與新檔；與 FROZEN 無交集，目錄不論有無尾斜線都包括子檔，且所有 Git／設定檢查成功 |
+| Q2 flag 關閉全綠？ | `python3 scripts/session_policy.py test` | 完整測試 exit 0 |
 | Q2′ flag 開啟功能測試綠？ | 臨時改 true 跑功能測試後改回 | exit 0 |
 | Q3 刪掉不壞？ | `removability_check.sh <dir>` | 獨立 worktree 的目前原始碼快照移除目錄與 flag → 限時測試 exit 0 → 清理成功；不搬動原始功能與 flag |
 
-- 失敗：修；3 次仍失敗 → `git checkout -- . && git clean -fd <dir>`，候選標 `[DROPPED]`
+- 失敗：修；3 次仍失敗 → 先用 `git diff` 核對，再用檔案工具逐檔還原本次修改，只移除本次新增的功能，候選標 `[DROPPED]`
 - 通過：commit `feat(hoard/NN-slug): <一句話>`；更新 CATALOG；回 Step 4
 - 檢查 exit code：0 通過、1 核心違規／測試失敗、2 設定／Git／逾時／清理等驗證錯誤。HOARD_TEST_TIMEOUT 預設 600 秒；本機依賴可能共用，測試指令不是安全沙箱內的程式。
 - 執行者：腳本
@@ -190,7 +190,7 @@
 - 執行者：模型
 
 **Step 7 收工**（STATE=finishing）
-- 動作：寫 TIMING；完整測試 → `TESTS-END.md`；`core_check.sh`；`git log BASE..HEAD`、`git diff BASE --name-only`；補完 CATALOG；commit `docs(hoard): catalog`；`git push -u origin hoard/<date>`；執行 `session_policy.py finish`；`catalog-reporter` 產生報告並原樣貼出
+- 動作：寫 TIMING；完整測試 → `TESTS-END.md`；`core_check.sh`；讀取 BASE 後代入 `git log <BASE_SHA>..HEAD`、`git diff <BASE_SHA> --name-only`；補完 CATALOG；commit `docs(hoard): catalog`；`git push -u origin hoard/<date>`；執行 `session_policy.py finish`；`catalog-reporter` 產生報告並原樣貼出
 - 輸出：`CATALOG.md`、遠端分支、報告
 - 執行者：模型＋腳本＋小模型
 
@@ -209,7 +209,7 @@
 | candidates.md / recent-commits.md | 模型 | 調研 |
 | TESTS-START.md / TESTS-END.md / test-audit.md | 模型 / test_audit.py | 測試對照 |
 | coupling-warn.md | coupling_audit.py | 互引警告 |
-| blocked.log | guards | 被擋動作 |
+| blocked.log | guards | 被擋動作，僅守門程式可追加 |
 | removability-<slug>.log | removability_check.sh | 可刪檢查記錄 |
 | cards/ | 模型 | 截圖/輸出 |
 | TIMING | 模型 | 時間統計 |
@@ -218,8 +218,8 @@
 
 | 類別 | 規則 |
 |---|---|
-| Git | 僅 `hoard/*`；禁 merge/rebase/reset --hard/--force/切主分支；push 僅至 hoard/* |
-| 核心凍結 | FROZEN 內路徑禁寫；Step 2 只新增未凍結的掛載點，記錄 CORE_BASE 後也凍結 |
+| Git | 僅 `hoard/*`；branch 僅准查詢，禁 amend、merge/rebase/reset --hard/--force/切主分支；push 僅至 hoard/* |
+| 核心凍結 | 以事件頂層 cwd 解析相對寫入，無法確認時拒絕；FROZEN 內路徑禁寫；Step 2 只新增未凍結的掛載點，記錄 CORE_BASE 後也凍結 |
 | 禁改清單 | CI、migration、`appsettings*`/`*.config`/`.env*`、`*.csproj`/`package.json`/lock/`requirements*` |
 | 依賴 | 禁安裝第三方套件 |
 | 規模 | 單功能 ≤5 檔、≤300 行淨增（模型自律，picker 標 SLICE） |

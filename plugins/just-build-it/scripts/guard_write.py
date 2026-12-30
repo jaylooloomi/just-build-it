@@ -7,7 +7,7 @@ import os
 import re
 import sys
 from session_policy import active
-from path_policy import PathPolicy, PolicyError, project_root
+from path_policy import PathPolicy, PolicyError, project_root, event_cwd, run_guard
 
 PATCH_HDR = re.compile(r'^\*\*\* (?:Add|Update|Delete) File: (.+)$|^\*\*\* Move to: (.+)$', re.M)
 
@@ -24,7 +24,7 @@ def log_block(root, rule, detail):
 
 def deny(root, message, detail=''):
     log_block(root, message, detail)
-    sys.stderr.write(f'囤貨防線阻擋：{message}。請記錄到 CATALOG.md「需要你決定的事」。\n')
+    sys.stderr.write(f'囤貨防線阻擋：{message}。請改寫範圍內的非凍結檔，或記錄到 CATALOG.md。\n')
     sys.exit(2)
 
 
@@ -36,7 +36,8 @@ def main():
     except (ValueError, OSError) as error:
         deny(root, str(error))
     try:
-        ti = json.load(sys.stdin).get('tool_input', {}) or {}
+        event = json.load(sys.stdin)
+        ti = event.get('tool_input', {}) or {}
         if not isinstance(ti, dict):
             raise ValueError('tool_input must be an object')
     except (ValueError, TypeError, AttributeError):
@@ -49,7 +50,7 @@ def main():
     try:
         policy = PathPolicy(root)
         for path in paths:
-            reason = policy.check_write(path)
+            reason = policy.check_write(path, cwd=event_cwd(event, root))
             if reason:
                 deny(root, reason, path)
     except (PolicyError, OSError, ValueError) as error:
@@ -57,4 +58,4 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    run_guard(main)

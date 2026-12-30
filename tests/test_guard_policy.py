@@ -27,8 +27,8 @@ def guarded(tmp_path, pin_session):
 
 def guard(root, script, tool_input):
     return subprocess.run([sys.executable, SCRIPTS / script],
-                          input=json.dumps({'tool_input': tool_input}),
-                          capture_output=True, text=True, cwd=root,
+                          input=json.dumps({'cwd': str(root), 'tool_input': tool_input}),
+                          capture_output=True, encoding='utf-8', cwd=root,
                           env=dict(os.environ, CLAUDE_PROJECT_DIR=str(root)))
 
 

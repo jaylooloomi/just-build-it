@@ -11,6 +11,7 @@ import os
 from pathlib import Path, PureWindowsPath
 import re
 import shutil
+import secrets
 import signal
 import subprocess
 import sys
@@ -85,7 +86,7 @@ def validate(root, argument):
 
 def snapshot_paths(root, feature):
     raw = git(root, 'ls-files', '-z', '--cached', '--others', '--exclude-standard')
-    files = {Path(os.fsdecode(p)) for p in raw.split(b'\0') if p}
+    files = {Path(p.decode('utf-8')) for p in raw.split(b'\0') if p}
     # Even an ignored feature tree must be represented, including sibling features.
     # Do not traverse installed dependencies or generated interpreter caches.
     feature_roots = {feature.parent}
@@ -115,7 +116,7 @@ def copy_current(root, worktree, feature):
     for raw in tracked:
         if not raw:
             continue
-        rel = Path(os.fsdecode(raw))
+        rel = Path(raw.decode('utf-8'))
         original = root / rel
         if not original.exists() and not original.is_symlink():
             target = worktree / rel
@@ -150,7 +151,7 @@ def link_dependencies(root, worktree):
     for name in raw.split(b'\0'):
         if not name:
             continue
-        rel = Path(os.fsdecode(name).rstrip('/'))
+        rel = Path(name.decode('utf-8').rstrip('/'))
         if rel.name not in DEPENDENCIES:
             continue
         original, target = root / rel, worktree / rel
@@ -206,6 +207,63 @@ def run_suite(command, worktree, log, timeout):
             stop_process(process)
 
 
+def lock_snapshot(stream):
+    """The OS releases this exclusive lease even on forced termination."""
+    stream.seek(0)
+    if os.name == 'nt':
+        import msvcrt
+        msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+    else:
+        import fcntl
+        fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def mark_snapshot(worktree, lease):
+    token = secrets.token_hex(32)
+    lease.write(token.encode('ascii'))
+    lease.flush()
+    lock_snapshot(lease)
+    admin = Path(git(worktree, 'rev-parse', '--absolute-git-dir').decode().strip())
+    marker = {'path': str(worktree), 'token': token, 'head': (admin / 'HEAD').read_text().strip()}
+    (admin / 'jbi-removal.json').write_text(json.dumps(marker), encoding='utf-8')
+
+
+def reclaim_snapshots(root):
+    """Only reclaim matching Git registrations with our unlocked private lease."""
+    common = git(root, 'rev-parse', '--git-common-dir').decode().strip()
+    registry = (root / common / 'worktrees').resolve()
+    temp = Path(tempfile.gettempdir()).resolve()
+    for marker in registry.glob('*/jbi-removal.json'):
+        try:
+            admin = marker.parent
+            if marker.resolve() != marker or (admin / 'locked').exists():
+                continue
+            data = json.loads(marker.read_text(encoding='utf-8'))
+            target = Path(data['path'])
+            parent = target.parent
+            if (parent.parent != temp or not parent.name.startswith('hoard-removal-')
+                    or target.name != 'snapshot' or target.resolve() != target
+                    or target == root or not re.fullmatch('[0-9a-f]{40,64}', data['head'])
+                    or (admin / 'HEAD').read_text().strip() != data['head']):
+                continue
+            registered = Path((admin / 'gitdir').read_text(encoding='utf-8').strip())
+            lease = parent / 'owner.lock'
+            if registered != target / '.git' or lease.resolve() != lease:
+                continue
+            with lease.open('r+b') as stream:
+                lock_snapshot(stream)
+                if stream.read() != data['token'].encode('ascii'):
+                    continue
+                if Path(git(target, 'rev-parse', '--absolute-git-dir').decode().strip()) != admin:
+                    continue
+                git(root, 'worktree', 'remove', '--force', str(target))
+            lease.unlink()
+            parent.rmdir()
+        except (CheckError, OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
+            # Live owner, incomplete registration or changed identity: leave it alone.
+            continue
+
+
 def interrupted(signum, _frame):
     raise CheckError('verification interrupted by signal ' + str(signum))
 
@@ -213,6 +271,7 @@ def interrupted(signum, _frame):
 def main():
     worktree = None
     temporary = None
+    lease = None
     root = None
     result = 2
     message = ''
@@ -228,9 +287,12 @@ def main():
             raise CheckError('nested removability checks are not supported')
         for sig in (signal.SIGINT, signal.SIGTERM):
             signal.signal(sig, interrupted)
+        reclaim_snapshots(root)
         temporary = Path(tempfile.mkdtemp(prefix='hoard-removal-')).resolve()
         worktree = temporary / 'snapshot'
         git(root, 'worktree', 'add', '--detach', '--quiet', str(worktree), 'HEAD')
+        lease = (temporary / 'owner.lock').open('x+b')
+        mark_snapshot(worktree, lease)
         copy_current(root, worktree, rel)
         link_dependencies(root, worktree)
         target = require_plain_path(worktree, rel)
@@ -255,8 +317,12 @@ def main():
             except (CheckError, OSError, subprocess.SubprocessError) as exc:
                 result = 2
                 message = 'REMOVABILITY-ERROR: worktree cleanup failed: ' + str(exc) + '; retained at ' + str(worktree)
+        if lease is not None:
+            lease.close()
         if temporary is not None and temporary.is_dir() and not (temporary / 'snapshot').exists():
             try:
+                if lease is not None:
+                    (temporary / 'owner.lock').unlink()
                 temporary.rmdir()
             except OSError as exc:
                 result = 2
@@ -266,4 +332,6 @@ def main():
 
 
 if __name__ == '__main__':
+    sys.stdout.reconfigure(encoding='utf-8')
+    sys.stderr.reconfigure(encoding='utf-8')
     sys.exit(main())

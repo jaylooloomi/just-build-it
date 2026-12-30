@@ -61,7 +61,7 @@ if [ "$remain" -le "$pack_sec" ]; then
   echo packaging > "$P/STATE"
   cat >&2 <<MSG
 進入打包階段（剩餘約 ${remain_min} 分鐘）。不准再開新功能。依 feature-hoarder skill Step 5：
-- 正在做的功能：能在 10 分鐘內通過三題檢查就完成並 commit；否則 git stash 或 commit 加 [WIP-DROPPED] 並從 CATALOG.md 移除，不留半成品。
+- 正在做的功能：能在 10 分鐘內通過三題檢查就完成並 commit；否則以檔案工具逐檔還原自己的修改，移除本次新建的功能與對應卡片，不留半成品。
 - 跑 core_check.sh；對每個功能跑 removability_check.sh，結果寫進 CATALOG.md。
 - 確認 features/flags.json 全部預設 false、總開關面板／切換說明可用。
 - 整理 CATALOG.md：人只看卡片不看 code；每張卡 ≤ 3 行＋一個開啟指令＋一個刪除指令。

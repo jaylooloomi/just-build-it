@@ -7,6 +7,7 @@ This is a guardrail, not a sandbox for arbitrary interpreters or scripts.
 import os
 import re
 import subprocess
+import sys
 
 
 class PolicyError(ValueError):
@@ -15,11 +16,12 @@ class PolicyError(ValueError):
 
 PROTECTED = re.compile(
     r'(^|/)(\.(?:git|just-build-it)(?:/.*)?'
-    r'|\.hoard-pipeline(?:/(?:ACTIVE|BASE|CORE_BASE|FROZEN|DONE|STATE|START|DEADLINE|turns|TEST_CMD)(?:/.*)?)?'
-    r'|\.gitlab-ci\.yml|\.github/workflows(?:/.*)?|[Mm]igrations?(?:/.*)?'
-    r'|appsettings[^/]*\.json|\.env[^/]*|web\.config|app\.config|[^/]*\.csproj'
-    r'|package\.json|package-lock\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?'
-    r'|requirements[^/]*\.txt|Directory\.Packages\.props)$', re.I)
+    r'|\.hoard-pipeline(?:/(?:ACTIVE|BASE|CORE_BASE|FROZEN|DONE|STATE|START|DEADLINE|turns|TEST_CMD|blocked\.log)(?:/.*)?)?'
+    r'|\.gitlab-ci\.ya?ml|\.github/workflows(?:/.*)?|migrations?(?:/.*)?'
+    r'|\.circleci/config\.ya?ml|Jenkinsfile|azure-pipelines\.ya?ml|\.travis\.ya?ml'
+    r'|appsettings[^/]*|\.env[^/]*|[^/]*\.config|[^/]*\.csproj'
+    r'|package\.json|package-lock\.json|pnpm-lock\.yaml|[^/]*\.lock|bun\.lockb|[^/]*[.-]lock\.(?:json|yaml|yml)'
+    r'|requirements[^/]*|Directory\.Packages\.props)$', re.I)
 
 
 def project_root():
@@ -28,10 +30,42 @@ def project_root():
         return os.path.realpath(root)
     try:
         result = subprocess.run(['git', 'rev-parse', '--show-toplevel'],
-                                capture_output=True, text=True, timeout=5, check=True)
+                                capture_output=True, encoding="utf-8", timeout=5, check=True)
         return os.path.realpath(result.stdout.strip())
-    except (OSError, subprocess.SubprocessError):
-        return os.path.realpath(os.getcwd())
+    except subprocess.CalledProcessError:
+        # Outside a project there is no Git root. Never fall back to an
+        # unguarded subdirectory when Git failed inside a checkout.
+        from pathlib import Path
+        here = Path.cwd()
+        if any(os.path.lexists(parent / '.git') for parent in (here, *here.parents)):
+            raise
+        return str(here)
+
+
+def event_cwd(event, root):
+    cwd = event.get('cwd')
+    if cwd is None:
+        return None
+    if not isinstance(cwd, str) or not os.path.isabs(cwd) or not os.path.isdir(cwd):
+        raise PolicyError('Invalid event cwd')
+    cwd = canonical(cwd)
+    if os.path.commonpath([canonical(root), cwd]) != canonical(root):
+        raise PolicyError('Outside project cwd')
+    return cwd
+
+
+def run_guard(main):
+    try:
+        sys.stderr.reconfigure(encoding='utf-8')
+        sys.stdout.reconfigure(encoding='utf-8')
+        sys.stdin.reconfigure(encoding='utf-8', errors='strict')
+        main()
+    except Exception as exc:
+        # Only exit 2 blocks the tool. A parser/IO error must never leak exit 1.
+        try:
+            print('囤貨防線阻擋：無法驗證操作，請檢查工作目錄及輸入。', exc, file=sys.stderr)
+        finally:
+            sys.exit(2)
 
 
 def canonical(path):
@@ -39,7 +73,7 @@ def canonical(path):
 
 
 def load_frozen(root):
-    """Load validated relative exact-file / trailing-slash-directory entries.
+    """Match entries and descendants even after a directory was removed or replaced.
 
     Empty or comments-only files are valid: a measured project can have no
     frozen candidates. Missing, unreadable or malformed files are errors.
@@ -70,7 +104,7 @@ def is_frozen(rel, frozen):
     rel = os.path.normcase(os.path.normpath(rel)).replace('\\', '/')
     for entry in frozen:
         entry = os.path.normcase(entry).replace('\\', '/')
-        if rel == entry.rstrip('/') or (entry.endswith('/') and rel.startswith(entry)):
+        if rel == entry.rstrip('/') or rel.startswith(entry.rstrip('/') + '/'):
             return True
     return False
 
@@ -79,7 +113,7 @@ class PathPolicy:
     def __init__(self, root):
         self.root = canonical(root)
         self.frozen = load_frozen(self.root)
-        self.frozen_absolute = [(canonical(os.path.join(self.root, entry)), entry.endswith('/'))
+        self.frozen_absolute = [canonical(os.path.join(self.root, entry))
                                 for entry in self.frozen]
 
     def check_write(self, path, cwd=None, recursive=False):
@@ -91,6 +125,8 @@ class PathPolicy:
         # Git Bash commonly passes /c/... paths to Windows Python.
         if os.name == 'nt' and re.match(r'^/[A-Za-z]/', path):
             path = path[1] + ':' + path[2:]
+        if not cwd and not os.path.isabs(path):
+            raise PolicyError('Relative write requires an absolute event cwd')
         base = cwd or self.root
         lexical = os.path.abspath(os.path.join(base, path))
         absolute = canonical(lexical)
@@ -104,8 +140,8 @@ class PathPolicy:
             rel = os.path.relpath(candidate, self.root).replace('\\', '/')
             if PROTECTED.search(rel):
                 return '禁改清單：' + rel
-        for frozen, directory in self.frozen_absolute:
-            if (absolute == frozen or (directory and absolute.startswith(frozen + os.sep))
+        for frozen in self.frozen_absolute:
+            if (absolute == frozen or absolute.startswith(frozen + os.sep)
                     or (recursive and frozen.startswith(absolute.rstrip(os.sep) + os.sep))):
                 return '核心凍結：' + path
         if recursive and os.path.isdir(absolute):

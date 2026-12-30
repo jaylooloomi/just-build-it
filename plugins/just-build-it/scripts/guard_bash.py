@@ -9,7 +9,7 @@ Exit 2 + stderr = block. Exit 0 = allow.
 """
 import json, os, re, shlex, sys
 from session_policy import active
-from path_policy import PathPolicy, PolicyError, project_root
+from path_policy import PathPolicy, PolicyError, project_root, event_cwd, run_guard
 
 ROOT = None
 CMD = ''
@@ -27,7 +27,7 @@ def log_block(root, rule, detail):
 
 def deny(msg):
     if ROOT: log_block(ROOT, msg, CMD)
-    sys.stderr.write(f"囤貨防線阻擋：{msg}。囤貨模式不允許此動作；改用其他方式，或記錄到 CATALOG.md「需要你決定的事」。\n")
+    sys.stderr.write(f"囤貨防線阻擋：{msg}。請改用檔案工具、git grep 或 python3 scripts/session_policy.py test。\n")
     sys.exit(2)
 
 def mark_redirections(cmd):
@@ -44,6 +44,8 @@ def mark_redirections(cmd):
             if char == quote: quote = None
         elif char in "'\"":
             quote = char; out.append(char)
+        elif char in '*?[{':
+            deny('Quote literal patterns to avoid shell expansion')
         elif char == '>':
             fd = re.match(r'>&(\d+|-)', cmd[i:])
             if fd:
@@ -132,14 +134,25 @@ def check_segment(seg, cwd):
         deny('Expected a command on the trusted PATH')
     if w == 'command' and seg[1:2] in (['-v'], ['-V']):
         return cwd
+    if w in ('find', 'rg'):
+        # Positive option lists exclude actions, preprocessors, compressed search
+        # and output-file switches, including abbreviated and clustered forms.
+        allowed = ({'-name', '-iname', '-type', '-path', '-maxdepth', '-mindepth', '-print', '-print0'}
+                   if w == 'find' else
+                   {'-n', '-i', '-l', '-F', '-g', '--files', '--hidden', '--glob', '--line-number', '--'})
+        if any(arg.startswith('-') and arg not in allowed for arg in seg[1:]):
+            deny('Unsupported search option')
+        return cwd
     if w == 'pytest' or (w in ('python', 'python3') and seg[1:3] == ['-m', 'pytest']):
         args = seg[1:] if w == 'pytest' else seg[3:]
-        if any(arg.startswith('-') and arg not in ('-q', '-v', '-x') for arg in args):
+        if any(arg.startswith('@') or (arg.startswith('-') and arg not in ('-q', '-v', '-x', '-k'))
+               for arg in args):
             deny('Use the pinned test command for custom options')
         return cwd
     if w in ('python', 'python3', 'bash') and len(seg) >= 2:
         scripts = os.path.dirname(os.path.realpath(__file__))
-        script = os.path.abspath(os.path.join(cwd, seg[1]))
+        if not cwd and not os.path.isabs(seg[1]): deny('Missing script cwd')
+        script = os.path.abspath(os.path.join(cwd or ROOT, seg[1]))
         if os.path.normcase(os.path.dirname(script)) == os.path.normcase(scripts):
             name = os.path.basename(script)
             if w == 'bash' and name in ('core_check.sh', 'removability_check.sh'):
@@ -159,6 +172,12 @@ def check_segment(seg, cwd):
             deny('Unsupported git operation')
         if any(arg.startswith(('--output', '--exec', '--open-files-in-pager', '-O')) for arg in args):
             deny('Unsupported git output or executable option')
+        if sub == 'branch' and any(arg not in ('--show-current', '--list', '-l', '-a', '-r', '-v', '-vv')
+                                   for arg in args):
+            deny('Use git branch --show-current or git branch --list')
+        if sub == 'commit' and any(arg.startswith('--') and arg not in ('--', '--message', '--all', '--verbose')
+                                   for arg in args):
+            deny('Use git commit -m with a new message')
         if sub == 'push':
             flags = [a for a in args if a.startswith('-')]
             pos = [a for a in args if not a.startswith('-')]
@@ -205,7 +224,8 @@ def main():
     except (ValueError, OSError) as error:
         deny(str(error))
     try:
-        ti = json.load(sys.stdin).get('tool_input', {})
+        event = json.load(sys.stdin)
+        ti = event.get('tool_input', {})
         cmd = ti.get('command', '')
         if not isinstance(cmd, str): raise ValueError('command must be a string')
     except (ValueError, TypeError, AttributeError):
@@ -216,10 +236,8 @@ def main():
         POLICY = PathPolicy(root)
     except (PolicyError, OSError, ValueError) as error:
         deny(str(error))
-    cwd = ti.get('cwd') or ti.get('workdir') or root
-    if not isinstance(cwd, str): deny('Invalid cwd')
-    if not os.path.isabs(cwd): cwd = os.path.join(root, cwd)
+    cwd = event_cwd(event, root)
     check_command(cmd, cwd)
 
 if __name__ == '__main__':
-    main()
+    run_guard(main)

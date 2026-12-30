@@ -29,7 +29,7 @@ def make_py_project(root, hot=False):
 
 def test_preflight_whole_mode(tmp_path):
     make_py_project(tmp_path)
-    out = json.loads(subprocess.run([sys.executable, S / 'preflight.py', str(tmp_path), '--json'], capture_output=True, text=True, check=True).stdout)
+    out = json.loads(subprocess.run([sys.executable, S / 'preflight.py', str(tmp_path), '--json'], capture_output=True, encoding='utf-8', check=True).stdout)
     assert out['stack'] == 'python' and out['product_type'] == 'cli'
     assert out['mode'] == 'whole'
     assert (tmp_path / '.hoard-pipeline/FROZEN').exists()
@@ -39,7 +39,7 @@ def test_preflight_whole_mode(tmp_path):
 def test_preflight_module_mode_when_hot(tmp_path, monkeypatch):
     make_py_project(tmp_path, hot=True)
     monkeypatch.setenv('HOARD_HOT_RATIO', '0.05')
-    out = json.loads(subprocess.run([sys.executable, S / 'preflight.py', str(tmp_path), '--json'], capture_output=True, text=True, check=True).stdout)
+    out = json.loads(subprocess.run([sys.executable, S / 'preflight.py', str(tmp_path), '--json'], capture_output=True, encoding='utf-8', check=True).stdout)
     assert out['coupling']['hot_files'] == 1
     assert out['mode'] == 'module'
     assert 'app/core.py' in out['frozen']
@@ -48,19 +48,19 @@ def test_preflight_module_mode_when_hot(tmp_path, monkeypatch):
 def test_preflight_excluded_type(tmp_path):
     make_py_project(tmp_path)
     (tmp_path / 'README.md').write_text('# ERP\n企業資源規劃 ERP ledger accounting\n')
-    out = json.loads(subprocess.run([sys.executable, S / 'preflight.py', str(tmp_path), '--json'], capture_output=True, text=True, check=True).stdout)
+    out = json.loads(subprocess.run([sys.executable, S / 'preflight.py', str(tmp_path), '--json'], capture_output=True, encoding='utf-8', check=True).stdout)
     assert out['excluded_type'] and out['mode'] in ('module', 'plugin')
 
 
 def test_scope_override_forces_module(tmp_path):
     make_py_project(tmp_path)
-    out = json.loads(subprocess.run([sys.executable, S / 'preflight.py', str(tmp_path), '--scope', 'app', '--json'], capture_output=True, text=True, check=True).stdout)
+    out = json.loads(subprocess.run([sys.executable, S / 'preflight.py', str(tmp_path), '--scope', 'app', '--json'], capture_output=True, encoding='utf-8', check=True).stdout)
     assert out['mode'] == 'module' and out['scope'] == 'app'
 
 
 def run_guard(root, tool_input, script='guard_write.py'):
     env = dict(os.environ, CLAUDE_PROJECT_DIR=str(root))
-    return subprocess.run([sys.executable, S / script], input=json.dumps({'tool_input': tool_input}), capture_output=True, text=True, env=env)
+    return subprocess.run([sys.executable, S / script], input=json.dumps({'cwd': str(root), 'tool_input': tool_input}), capture_output=True, encoding='utf-8', env=env)
 
 
 def test_write_guard_blocks_frozen_only_when_active(tmp_path, pin_session):
@@ -142,15 +142,15 @@ def test_removability_and_core_check(tmp_path):
     python = shlex.quote(sys.executable.replace('\\', '/'))
     (p / 'TEST_CMD').write_text(f'{python} -m pytest -q tests')
     env = dict(os.environ, CLAUDE_PROJECT_DIR=str(root))
-    r = subprocess.run([shutil.which('bash'), S / 'removability_check.sh', 'app/features/01-hello'], capture_output=True, text=True, env=env)
+    r = subprocess.run([shutil.which('bash'), S / 'removability_check.sh', 'app/features/01-hello'], capture_output=True, encoding='utf-8', env=env)
     assert r.returncode == 0 and 'REMOVABLE' in r.stdout
     assert (root / 'app/features/01-hello/hello.py').exists()        # restored
     assert json.loads((root / 'app/features/flags.json').read_text()) == {'01-hello': False}  # restored
     # core untouched → clean
-    r = subprocess.run([shutil.which('bash'), S / 'core_check.sh'], capture_output=True, text=True, env=env, cwd=root)
+    r = subprocess.run([shutil.which('bash'), S / 'core_check.sh'], capture_output=True, encoding='utf-8', env=env, cwd=root)
     assert r.returncode == 0 and 'CORE-CLEAN' in r.stdout
     (root / 'app/core.py').write_text('def run(): return 2\n')
-    r = subprocess.run([shutil.which('bash'), S / 'core_check.sh'], capture_output=True, text=True, env=env, cwd=root)
+    r = subprocess.run([shutil.which('bash'), S / 'core_check.sh'], capture_output=True, encoding='utf-8', env=env, cwd=root)
     assert r.returncode == 1 and 'CORE-TOUCHED' in r.stdout
 
 
@@ -159,7 +159,7 @@ def test_preflight_scans_debt_and_docs(tmp_path):
     (tmp_path / 'app/m1.py').write_text('# TODO: handle empty input\ndef f1(): return 1\n')
     (tmp_path / 'tests/test_core.py').write_text('import pytest\n@pytest.mark.skip\ndef test_x(): pass\n')
     (tmp_path / 'docs').mkdir(); (tmp_path / 'docs/adr-001.md').write_text('# ADR\n')
-    out = json.loads(subprocess.run([sys.executable, S / 'preflight.py', str(tmp_path), '--json'], capture_output=True, text=True, check=True).stdout)
+    out = json.loads(subprocess.run([sys.executable, S / 'preflight.py', str(tmp_path), '--json'], capture_output=True, encoding='utf-8', check=True).stdout)
     assert out['debt']['todo_count'] == 1 and out['debt']['skip_count'] == 1
     assert out['debt']['todos'][0][0] == 'app/m1.py'
     assert 'README.md' in out['docs'] and 'docs/adr-001.md' in out['docs']

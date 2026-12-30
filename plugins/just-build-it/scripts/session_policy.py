@@ -33,11 +33,11 @@ def active(root):
         expected = json.loads(record.read_text(encoding='utf-8'))
     except FileNotFoundError:
         if os.path.lexists(Path(root) / '.hoard-pipeline/ACTIVE'):
-            raise ValueError('Unverified ACTIVE or FROZEN: initialize with session_policy.py start')
+            raise ValueError('Unverified ACTIVE or FROZEN: stop automation, review and archive .hoard-pipeline outside the project, then repeat preflight and start')
         return False
     current = controls(root)
     if expected != current or current['ACTIVE'] is None:
-        raise ValueError('Session mismatch: ACTIVE, BASE, CORE_BASE, FROZEN or DONE')
+        raise ValueError('Session mismatch: ACTIVE, BASE, CORE_BASE, FROZEN, DONE or TEST_CMD')
     return True
 
 
@@ -68,7 +68,7 @@ def mount(root, paths):
     pipeline = Path(root) / '.hoard-pipeline'
     if not active(root) or (pipeline / 'CORE_BASE').exists() or not paths:
         raise ValueError('Expected first mount and explicit paths')
-    if check(root, include_head=True):
+    if check(root):
         raise ValueError('Frozen files changed before mount')
     for path in paths:
         if (not path.strip() or path.startswith(('#', '/', '-')) or '..' in path.split('/')
@@ -96,6 +96,8 @@ def finish(root):
 
 
 if __name__ == '__main__':
+    sys.stdout.reconfigure(encoding='utf-8')
+    sys.stderr.reconfigure(encoding='utf-8')
     from path_policy import project_root
 
     root = project_root()
