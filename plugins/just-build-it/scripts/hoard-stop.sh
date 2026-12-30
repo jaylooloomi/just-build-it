@@ -9,7 +9,12 @@ ROOT="${CLAUDE_PROJECT_DIR:-$(git rev-parse --show-toplevel 2>/dev/null || pwd)}
 P="$ROOT/.hoard-pipeline"
 S="$(dirname "$0")"
 
-[ -f "$P/ACTIVE" ] || exit 0
+python3 "$S/session_policy.py" verify
+case $? in
+  0) ;;
+  1) exit 0 ;;
+  *) echo "Session verification failed" >&2; exit 2 ;;
+esac
 python3 "$S/test_audit.py" "$ROOT" >/dev/null 2>&1 || true
 [ -f "$P/DONE" ] && exit 0
 
@@ -33,7 +38,7 @@ finish() {
 囤貨結束條件已到（$1）。這是最後一回合，依 feature-hoarder skill Step 6 收工：
 (1) 跑 core_check.sh；印出 git log --oneline ${base}..HEAD 與 git diff ${base} --name-only；
 (2) 寫入 .hoard-pipeline/TIMING，補完 CATALOG.md（每個功能一張卡：一句話／怎麼開／怎麼刪／測試狀態）；
-(3) git push -u origin hoard/<date>；(4) touch .hoard-pipeline/DONE && rm .hoard-pipeline/ACTIVE；
+(3) git push -u origin hoard/<date>；(4) python3 "$S/session_policy.py" finish；
 (5) 呼叫 catalog-reporter 子代理，把「報告老闆」原樣貼出。然後停止。
 MSG
   echo finishing > "$P/STATE"; exit 2

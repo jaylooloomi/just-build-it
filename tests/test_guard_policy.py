@@ -12,7 +12,7 @@ SCRIPTS = pathlib.Path(__file__).resolve().parents[1] / 'plugins/just-build-it/s
 
 
 @pytest.fixture
-def guarded(tmp_path):
+def guarded(tmp_path, pin_session):
     pipeline = tmp_path / '.hoard-pipeline'
     pipeline.mkdir()
     (pipeline / 'ACTIVE').touch()
@@ -21,6 +21,7 @@ def guarded(tmp_path):
     (tmp_path / 'app/core.py').write_text('original\n')
     (tmp_path / 'app/kernel/run.py').write_text('original\n')
     (tmp_path / 'features/01-new').mkdir(parents=True)
+    pin_session()
     return tmp_path
 
 
@@ -69,6 +70,13 @@ def guard(root, script, tool_input):
     'bash.exe -c "sed.exe -i s/old/new/ app/core.py"',
     'env.exe -i sed.exe -i s/old/new/ app/core.py',
     'git.exe merge main',
+    'git push -uf origin hoard/topic',
+    'pytest --junitxml=app/core.py',
+    'echo x > .git/config',
+    'echo x > ../outside',
+    'echo x > .hoard-pipeline/STATE',
+    'echo x > .hoard-pipeline/DONE',
+    'echo x > .hoard-pipeline/TEST_CMD',
     'git.exe reset --hard',
     'git.exe push origin main',
     'git.exe push --force origin hoard/test',
@@ -124,9 +132,9 @@ def test_missing_or_invalid_frozen_fails_closed(guarded, script, contents):
 
 
 @pytest.mark.parametrize('script', ['guard_bash.py', 'guard_write.py'])
-def test_inactive_guard_ignores_missing_configuration(guarded, script):
-    (guarded / '.hoard-pipeline/ACTIVE').unlink()
-    (guarded / '.hoard-pipeline/FROZEN').unlink()
+def test_inactive_guard_ignores_missing_configuration(tmp_path, script):
+    guarded = tmp_path
+    (guarded / ".hoard-pipeline").mkdir()
     assert guard(guarded, script, {'command': 'rm -rf app', 'file_path': 'app/core.py'}).returncode == 0
 
 
@@ -139,8 +147,9 @@ def test_symlink_alias_cannot_write_frozen_file(guarded):
     assert guard(guarded, 'guard_bash.py', {'command': 'printf x > alias/core.py'}).returncode == 2
 
 
-def test_empty_measured_frozen_list_is_valid(guarded):
+def test_empty_measured_frozen_list_is_valid(guarded, pin_session):
     (guarded / '.hoard-pipeline/FROZEN').write_text('# no high-fan-in files\n')
+    pin_session()
     assert guard(guarded, 'guard_bash.py', {'command': 'git status'}).returncode == 0
 
 
@@ -149,3 +158,24 @@ def test_moving_parent_cannot_remove_protected_descendants(guarded):
     workflows.mkdir(parents=True)
     (workflows / 'test.yml').write_text('name: test\n')
     assert guard(guarded, 'guard_bash.py', {'command': 'mv .github backup'}).returncode == 2
+
+@pytest.mark.parametrize('name', ['FROZEN', 'BASE', 'CORE_BASE', 'ACTIVE'])
+@pytest.mark.parametrize('script', ['guard_bash.py', 'guard_write.py'])
+def test_session_controls_are_immutable(guarded, name, script):
+    path = '.hoard-pipeline/' + name
+    command = 'rm ' + path if name == 'ACTIVE' else 'echo HEAD > ' + path
+    assert guard(guarded, script, {'command': command, 'file_path': path}).returncode == 2
+
+
+@pytest.mark.parametrize('command', [
+    "echo '<<EOF'\necho x > app/core.py",
+    'cat <<< hello\necho x > app/core.py',
+    'pushd app >/dev/null && echo x > core.py',
+    'nice cp other.txt app/core.py',
+    'timeout 5 tee app/core.py',
+    "eval 'echo x > app/core.py'",
+    'echo app/core.py | xargs rm -f',
+    'unknown-wrapper cp other.txt app/core.py',
+])
+def test_unmodeled_execution_denied(guarded, command):
+    assert guard(guarded, 'guard_bash.py', {'command': command}).returncode == 2

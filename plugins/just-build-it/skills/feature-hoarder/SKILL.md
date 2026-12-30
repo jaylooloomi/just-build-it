@@ -21,7 +21,7 @@ description: 定時囤貨機。當使用者說「我不想上班」「幫我囤�
 
 - 子代理 `scope-finalizer`、`candidate-picker`、`catalog-reporter` 是 Claude Code 子代理；Codex 等環境改用平行 agent 功能把 `agents/*.md` 當指示交給它，沒有子代理就自己另開獨立步驟照做並在 CATALOG.md 註明。
 - 指令：Claude Code `/just-build-it:build`、`/just-build-it:stop`；Codex `$build`、`$stop`。
-- 腳本都在 `${CLAUDE_PLUGIN_ROOT}/scripts/`，下文簡寫為 `scripts/`。
+- 腳本都在 `${CLAUDE_PLUGIN_ROOT}/scripts/`，下文簡寫為 `scripts/`。啟用後請用外掛腳本的實際絕對路徑，展開變數後再送出指令；不支援 heredoc、變數展開、任意包裝或未列入允許清單的命令。
 
 ## 執行順序
 
@@ -66,7 +66,7 @@ preflight 會寫出三個檔：`preflight.json`（數字）、`FROZEN`（扇入�
 
 把定稿寫到 `.hoard-pipeline/SCOPE.md`，交給 `just-build-it:scope-finalizer` 子代理複核（它只檢查：FROZEN 是否涵蓋對外介面、功能落點是否在範圍內、TEST_CMD 是否真的能跑）。`VERDICT: ISSUES` 就照它的指出修。
 
-建立 `features/flags.json`（`{}`）和 `CATALOG.md` 骨架（格式見 Step 6）。commit：`chore(hoard): scope + preflight`。確認 FROZEN 已定稿後執行 `touch .hoard-pipeline/ACTIVE`，從此 hook 接管。
+建立 `features/flags.json`（`{}`）和 `CATALOG.md` 骨架（格式見 Step 6）。commit：`chore(hoard): scope + preflight`。確認 FROZEN 已定稿後執行 `python3 scripts/session_policy.py start`，從此 hook 接管。
 
 ### Step 2 — 建最小可掛載點（只做一次）
 
@@ -76,7 +76,7 @@ preflight 會寫出三個檔：`preflight.json`（數字）、`FROZEN`（扇入�
 - 掛載：依型態選一個（路由表註冊 / 指令註冊 / 事件 hook / 遊戲物件註冊 / middleware 串），功能透過它進入，核心不知道功能存在。
 - 總開關面板：能顯示所有功能與開關狀態的最小介面（web 就是 `/features` 頁；CLI 就是 `--features` 列表；遊戲就是 debug menu）。這是使用者隔天「試一下」的入口。
 
-掛載點只能加在 FROZEN 外的擴充點；若必須修改已凍結檔案，改選其他掛載方式，做不到就停止並報告。掛載點做完跑測試與 `core_check.sh`，commit：`feat(hoard): mount point + flag registry`。之後執行 `git rev-parse HEAD > .hoard-pipeline/CORE_BASE`，再把掛載點檔案加進 FROZEN。CORE_BASE 是掛載完成時的固定 commit，只在這一步設定一次；後續核心檢查對它比較，BASE 保留作為整批變更的審閱／MR 基準。
+掛載點只能加在 FROZEN 外的擴充點；若必須修改已凍結檔案，改選其他掛載方式，做不到就停止並報告。掛載點做完跑測試與 `core_check.sh`，commit：`feat(hoard): mount point + flag registry`。之後執行 `python3 scripts/session_policy.py mount <掛載點相對路徑...>`，由腳本加進 FROZEN。CORE_BASE 是掛載完成時的固定 commit，只在這一步設定一次；後續核心檢查對它比較，BASE 保留作為整批變更的審閱／MR 基準。
 
 ### Step 2b — 收尾車道：先做完既有 TODO，再囤新功能
 
@@ -133,7 +133,7 @@ bash scripts/core_check.sh                                  # Q1 核心有沒有
 python3 - <<'PY'                                             # Q2 flag 關閉時全綠？（預設就是關閉）
 import json;print(json.load(open('features/flags.json')))
 PY
-bash -c "$(cat .hoard-pipeline/TEST_CMD)"                    #    完整測試，必須全綠
+python3 scripts/session_policy.py test                    #    完整測試，必須全綠
 bash scripts/removability_check.sh <範圍>/features/<NN-slug>   # Q3 刪掉會不會壞？
 ```
 
@@ -149,13 +149,10 @@ bash scripts/removability_check.sh <範圍>/features/<NN-slug>   # Q3 刪掉會�
 
 hook 宣布收工後：
 
-0. 寫 TIMING：
-   ```bash
-   python3 -c "import time;P='.hoard-pipeline/';s=int(open(P+'START').read());d=int(open(P+'DEADLINE').read());e=int(time.time());f=lambda t:time.strftime('%Y-%m-%d %H:%M',time.localtime(t));h=lambda x:f'{x//3600}h{x%3600//60:02d}m';open(P+'TIMING','w').write(f'開始 {f(s)}｜結束 {f(e)}｜實際 {h(e-s)}／預定 {h(d-s)}\n')"
-   ```
+0. 用 date +%s 和 START、DEADLINE 計算起訖與實際／預定時間，以檔案工具寫入 .hoard-pipeline/TIMING。
 1. 用 TEST_CMD 再跑一次完整測試寫 `TESTS-END.md`；跑 `core_check.sh`；印 `git log --oneline $BASE..HEAD`、`git diff $BASE --name-only`。
 2. 補完 CATALOG.md；commit `docs(hoard): catalog`；`git push -u origin hoard/<date>`。
-3. `touch .hoard-pipeline/DONE && rm .hoard-pipeline/ACTIVE`。
+3. `python3 scripts/session_policy.py finish`。
 4. 呼叫 `just-build-it:catalog-reporter`，把回傳的報告原樣貼出，然後停止。
 
 ```markdown

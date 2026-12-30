@@ -259,7 +259,9 @@ Step 6  push 分支、貼「報告老闆」
   | 刪掉會不會壞？ | `removability_check.sh` | 在暫存 worktree 建立目前已追蹤／未追蹤原始碼快照，移除功能與 flag，限時跑測試後清理 |
   | 功能互相依賴？ | `coupling_audit.py`（hook 每 5 回合） | `features/<a>/` 不得 import `features/<b>/` |
 
-  先由 preflight 產生有效的 `FROZEN`，才建立 `ACTIVE`。寫入與 Shell 防線共用路徑正規化與凍結／禁改規則；啟用時 FROZEN 遺失或格式錯誤會拒絕操作。掛載點 commit 後，先將該 SHA 記入 `.hoard-pipeline/CORE_BASE` 再凍結掛載點；只記一次，BASE 保留作為審閱／MR 基準。
+  複核 FROZEN、BASE、TEST_CMD 後執行外掛的 `python3 scripts/session_policy.py start`。腳本固定基準 commit，依專案根目錄把快照存到 `~/.just-build-it/sessions/`。兩道寫入防護、Stop hook 和核心檢查都拒絕狀態不符的操作，包括 ACTIVE 遭刪除。掛載提交後用 `session_policy.py mount 路徑...` 驗證舊邊界、一次設定 CORE_BASE 並擴充 FROZEN。用 `session_policy.py test` 執行複核過的測試，Stop hook 進入 finishing 後才可用 `session_policy.py finish` 收工。舊版用 touch 啟用的工作階段須重新複核並啟動。
+
+  指令請填入已安裝腳本的實際路徑。Shell 防護只允許支援的命令並檢查寫入目標，拒絕未知包裝、heredoc 和變數展開。啟用前設定、外掛、PATH、Git 設定、測試與使用者帳戶都必須可信；同帳戶任意執行的程式仍能更改外部快照。
 
   檢查只有成功才回傳 **0**；發現違規或測試失敗回傳 **1**；無法完成驗證回傳 **2**（`CORE-ERROR`／`REMOVABILITY-ERROR`）。`HOARD_TEST_TIMEOUT` 可設定可刪檢查的測試逾時秒數，預設 **600**。隔離用來保護原始碼快照，測試指令仍須可信任；它不是安全沙箱。被忽略的 `node_modules`／`.venv`／`venv` 可透過連結共用依賴；設 `HOARD_SHARE_TEST_DEPS=0` 可停用，改用另備的測試環境。依賴連結無法建立、submodule 或外部原始碼符號連結都會明確回報無法驗證。
 

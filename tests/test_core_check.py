@@ -113,3 +113,53 @@ def test_mount_commit_has_separate_frozen_baseline(repo):
     assert (pipeline / 'BASE').read_text(encoding='utf-8') == base
     (repo / 'mount.py').write_text('registry = ["changed"]\n', encoding='utf-8')
     assert check(repo).returncode == 1
+
+
+def session(root, *args):
+    return subprocess.run([sys.executable, SCRIPT.with_name('session_policy.py'), *args],
+                          cwd=root, capture_output=True,
+                          env=dict(os.environ, CLAUDE_PROJECT_DIR=str(root)))
+
+
+@pytest.mark.parametrize('name', ['FROZEN', 'BASE', 'CORE_BASE', 'ACTIVE'])
+def test_tampering_after_activation_fails_closed(repo, pin_session, name):
+    assert session(repo, 'start').returncode == 0
+    assert check(repo).returncode == 0
+    path = repo / '.hoard-pipeline' / name
+    if name == 'ACTIVE':
+        path.unlink()
+    else:
+        path.write_text('' if name == 'FROZEN' else 'HEAD')
+    assert check(repo).returncode == 2
+    for script in ('guard_bash.py', 'guard_write.py'):
+        result = subprocess.run([sys.executable, SCRIPT.with_name(script)],
+                                input=b'{"tool_input":{"command":"git status","file_path":"ok"}}',
+                                capture_output=True, cwd=repo,
+                                env=dict(os.environ, CLAUDE_PROJECT_DIR=str(repo)))
+        assert result.returncode == 2
+
+
+def test_session_lifecycle(repo, pin_session):
+    assert session(repo, 'start').returncode == 0
+    assert session(repo, 'start').returncode != 0
+    (repo / 'mount.py').write_text('registry = []')
+    git(repo, 'add', 'mount.py')
+    git(repo, 'commit', '-qm', 'mount')
+    assert session(repo, 'mount', 'mount.py').returncode == 0
+    assert session(repo, 'mount', 'mount.py').returncode != 0
+    assert check(repo).returncode == 0
+    (repo / 'mount.py').write_text('changed')
+    assert check(repo).returncode == 1
+    assert session(repo, 'finish').returncode != 0
+    (repo / '.hoard-pipeline/STATE').write_text('finishing')
+    assert session(repo, 'finish').returncode == 0
+    assert not (repo / '.hoard-pipeline/ACTIVE').exists()
+
+
+def test_mount_cannot_pin_a_dirty_commit_behind_restored_index(repo, pin_session):
+    assert session(repo, 'start').returncode == 0
+    (repo / 'core.py').write_text('changed')
+    git(repo, 'commit', '-qam', 'bad mount')
+    git(repo, 'checkout', 'HEAD^', '--', 'core.py')
+    assert session(repo, 'mount', 'core.py').returncode != 0
+    assert not (repo / '.hoard-pipeline/CORE_BASE').exists()

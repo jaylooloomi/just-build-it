@@ -14,7 +14,9 @@ class PolicyError(ValueError):
 
 
 PROTECTED = re.compile(
-    r'(^|/)(\.gitlab-ci\.yml|\.github/workflows(?:/.*)?|[Mm]igrations?(?:/.*)?'
+    r'(^|/)(\.(?:git|just-build-it)(?:/.*)?'
+    r'|\.hoard-pipeline(?:/(?:ACTIVE|BASE|CORE_BASE|FROZEN|DONE|STATE|START|DEADLINE|turns|TEST_CMD)(?:/.*)?)?'
+    r'|\.gitlab-ci\.yml|\.github/workflows(?:/.*)?|[Mm]igrations?(?:/.*)?'
     r'|appsettings[^/]*\.json|\.env[^/]*|web\.config|app\.config|[^/]*\.csproj'
     r'|package\.json|package-lock\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?'
     r'|requirements[^/]*\.txt|Directory\.Packages\.props)$', re.I)
@@ -92,6 +94,12 @@ class PathPolicy:
         base = cwd or self.root
         lexical = os.path.abspath(os.path.join(base, path))
         absolute = canonical(lexical)
+        if os.name == 'nt' and (':' in os.path.splitdrive(path)[1]
+                                or any(part.endswith((' ', '.')) and part not in ('.', '..')
+                                       for part in path.replace('\\', '/').split('/'))):
+            return 'Ambiguous Windows path: ' + path
+        if os.path.commonpath([self.root, absolute]) != self.root:
+            return 'Outside project: ' + path
         for candidate in (lexical, absolute):
             rel = os.path.relpath(candidate, self.root).replace('\\', '/')
             if PROTECTED.search(rel):

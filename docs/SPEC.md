@@ -126,12 +126,12 @@
 
 **Step 1d 邊界複核**
 - 動作：`scope-finalizer` 六項檢查（模式一致、FROZEN 涵蓋介面、落點在範圍、TEST_CMD 可跑、FROZEN 無 glob）
-- 輸出：`VERDICT: OK | ISSUES`；通過後建立 ACTIVE，缺少有效 FROZEN 時防線不放行
+- 輸出：`VERDICT: OK | ISSUES`；通過後以 `session_policy.py start` 建立 ACTIVE，將 BASE 固定為 SHA；把 ACTIVE、BASE、CORE_BASE、FROZEN、DONE、TEST_CMD 的內容與有無存到使用者目錄下 `~/.just-build-it/sessions/`。啟用後不接受控制檔直接寫入，兩道防護與核心檢查都比對快照。未知命令、heredoc 和動態展開預設拒絕。
 - 失敗：ISSUES → 修 SCOPE/FROZEN 後重跑
 - 執行者：小模型
 
 **Step 2 掛載點**
-- 動作：`isEnabled(slug)` 讀 `features/flags.json`；掛載機制（路由/指令/事件/遊戲物件/middleware，依技術棧選一）；總開關面板；跑測試與 core_check；commit；記錄該 commit SHA 到 CORE_BASE；掛載點檔案加入 FROZEN
+- 動作：`isEnabled(slug)` 讀 `features/flags.json`；掛載機制（路由/指令/事件/遊戲物件/middleware，依技術棧選一）；總開關面板；跑測試與 core_check；commit；`session_policy.py mount 路徑...` 驗證 HEAD、索引與工作樹，記錄該 commit SHA 到 CORE_BASE 並將掛載點檔案加入 FROZEN
 - 約束：只在既有 FROZEN 外新增註冊點，不改既有行為；CORE_BASE 只設定一次，之後不得隨功能 commit 更新
 - 輸出：`features/flags.json`（`{}`）、`CATALOG.md` 骨架、commit `feat(hoard): mount point + flag registry`
 - 執行者：模型
@@ -178,7 +178,7 @@
 - 執行者：腳本
 
 **迴圈控制（Stop hook，每回合）**
-- 若 `DONE` 存在或無 `ACTIVE` → exit 0（不干擾）
+- 先驗證外部快照；不符時 exit 2，無快照且無 ACTIVE 時 exit 0（不干擾）
 - 若 `STOP` 存在 / now ≥ DEADLINE / turns ≥ MAX → 寫 STATE=finishing，exit 2 並送收工指示
 - 若 remain ≤ max(total×10%, 15min) → STATE=packaging，exit 2 並送打包指示
 - 否則 STATE=hoarding，exit 2 並送繼續指示；每 5 回合先跑 `coupling_audit.py`，有互引則附警告
@@ -190,7 +190,7 @@
 - 執行者：模型
 
 **Step 7 收工**（STATE=finishing）
-- 動作：寫 TIMING；完整測試 → `TESTS-END.md`；`core_check.sh`；`git log BASE..HEAD`、`git diff BASE --name-only`；補完 CATALOG；commit `docs(hoard): catalog`；`git push -u origin hoard/<date>`；touch DONE、rm ACTIVE；`catalog-reporter` 產生報告並原樣貼出
+- 動作：寫 TIMING；完整測試 → `TESTS-END.md`；`core_check.sh`；`git log BASE..HEAD`、`git diff BASE --name-only`；補完 CATALOG；commit `docs(hoard): catalog`；`git push -u origin hoard/<date>`；執行 `session_policy.py finish`；`catalog-reporter` 產生報告並原樣貼出
 - 輸出：`CATALOG.md`、遠端分支、報告
 - 執行者：模型＋腳本＋小模型
 
@@ -202,8 +202,8 @@
 
 | 檔 | 寫入者 | 用途 |
 |---|---|---|
-| ACTIVE / DONE / STOP | 模型 / 模型 / 人或模型 | 狀態旗標 |
-| BASE / CORE_BASE / START / DEADLINE / STATE / turns | 模型 / hook | 審閱基準／固定掛載點 commit／計時與狀態 |
+| ACTIVE / DONE / STOP | session_policy.py / session_policy.py / 人或模型 | 狀態旗標 |
+| BASE / CORE_BASE / START / DEADLINE / STATE / turns | session_policy.py / hook | 審閱基準／固定掛載點 commit／計時與狀態 |
 | preflight.json / FROZEN / SCOPE.draft.md | preflight.py | 量測結果 |
 | SCOPE.md / TEST_CMD | 模型 | 定稿邊界 |
 | candidates.md / recent-commits.md | 模型 | 調研 |

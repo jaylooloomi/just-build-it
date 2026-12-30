@@ -33,7 +33,7 @@ def test_preflight_whole_mode(tmp_path):
     assert out['stack'] == 'python' and out['product_type'] == 'cli'
     assert out['mode'] == 'whole'
     assert (tmp_path / '.hoard-pipeline/FROZEN').exists()
-    assert (tmp_path / '.hoard-pipeline/SCOPE.draft.md').read_text().startswith('# SCOPE')
+    assert (tmp_path / '.hoard-pipeline/SCOPE.draft.md').read_text(encoding='utf-8').startswith('# SCOPE')
 
 
 def test_preflight_module_mode_when_hot(tmp_path, monkeypatch):
@@ -63,12 +63,13 @@ def run_guard(root, tool_input, script='guard_write.py'):
     return subprocess.run([sys.executable, S / script], input=json.dumps({'tool_input': tool_input}), capture_output=True, text=True, env=env)
 
 
-def test_write_guard_blocks_frozen_only_when_active(tmp_path):
+def test_write_guard_blocks_frozen_only_when_active(tmp_path, pin_session):
     p = tmp_path / '.hoard-pipeline'; p.mkdir()
     (p / 'FROZEN').write_text('# core\napp/core.py\nsrc/kernel/\n')
     r = run_guard(tmp_path, {'file_path': 'app/core.py'})
     assert r.returncode == 0  # not ACTIVE → no interference
     (p / 'ACTIVE').touch()
+    pin_session()
     assert run_guard(tmp_path, {'file_path': 'app/core.py'}).returncode == 2
     assert run_guard(tmp_path, {'file_path': str(tmp_path / 'src/kernel/x.py')}).returncode == 2
     assert run_guard(tmp_path, {'file_path': 'app/features/01-x/x.py'}).returncode == 0
@@ -76,9 +77,10 @@ def test_write_guard_blocks_frozen_only_when_active(tmp_path):
     assert 'blocked.log' in os.listdir(p)
 
 
-def test_bash_guard_branch_prefix(tmp_path):
+def test_bash_guard_branch_prefix(tmp_path, pin_session):
     p = tmp_path / '.hoard-pipeline'; p.mkdir(); (p / 'ACTIVE').touch()
     (p / 'FROZEN').write_text('')
+    pin_session()
     assert run_guard(tmp_path, {'command': 'git push -u origin hoard/2026-10-26'}, 'guard_bash.py').returncode == 0
     assert run_guard(tmp_path, {'command': 'git push -u origin night-shift/x'}, 'guard_bash.py').returncode == 2
     assert run_guard(tmp_path, {'command': 'git merge main'}, 'guard_bash.py').returncode == 2
@@ -86,13 +88,14 @@ def test_bash_guard_branch_prefix(tmp_path):
 
 def run_stop(root, env_extra=None):
     env = dict(os.environ, CLAUDE_PROJECT_DIR=str(root), **(env_extra or {}))
-    return subprocess.run([shutil.which('bash'), S / 'hoard-stop.sh'], capture_output=True, text=True, env=env)
+    return subprocess.run([shutil.which('bash'), S / 'hoard-stop.sh'], capture_output=True, encoding='utf-8', env=env)
 
 
-def test_stop_hook_phases(tmp_path):
+def test_stop_hook_phases(tmp_path, pin_session):
     p = tmp_path / '.hoard-pipeline'; p.mkdir()
     assert run_stop(tmp_path).returncode == 0            # inactive
     (p / 'ACTIVE').touch(); (p / 'BASE').write_text('main')
+    pin_session()
     now = int(time.time())
     (p / 'START').write_text(str(now - 3600)); (p / 'DEADLINE').write_text(str(now + 3600))
     r = run_stop(tmp_path); assert r.returncode == 2 and '囤貨進行中' in r.stderr
@@ -107,8 +110,9 @@ def test_stop_hook_phases(tmp_path):
     assert run_stop(tmp_path).returncode == 0
 
 
-def test_stop_hook_user_stop(tmp_path):
+def test_stop_hook_user_stop(tmp_path, pin_session):
     p = tmp_path / '.hoard-pipeline'; p.mkdir(); (p / 'ACTIVE').touch()
+    pin_session()
     now = int(time.time()); (p / 'START').write_text(str(now)); (p / 'DEADLINE').write_text(str(now + 36000))
     (p / 'STOP').touch()
     r = run_stop(tmp_path); assert r.returncode == 2 and '使用者喊停' in r.stderr
@@ -159,5 +163,5 @@ def test_preflight_scans_debt_and_docs(tmp_path):
     assert out['debt']['todo_count'] == 1 and out['debt']['skip_count'] == 1
     assert out['debt']['todos'][0][0] == 'app/m1.py'
     assert 'README.md' in out['docs'] and 'docs/adr-001.md' in out['docs']
-    draft = (tmp_path / '.hoard-pipeline/SCOPE.draft.md').read_text()
+    draft = (tmp_path / '.hoard-pipeline/SCOPE.draft.md').read_text(encoding='utf-8')
     assert '## 0. 專案目的' in draft and '## 2b. 既有債務' in draft and 'app/m1.py:1' in draft

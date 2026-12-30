@@ -6,6 +6,7 @@ import json
 import os
 import re
 import sys
+from session_policy import active
 from path_policy import PathPolicy, PolicyError, project_root
 
 PATCH_HDR = re.compile(r'^\*\*\* (?:Add|Update|Delete) File: (.+)$|^\*\*\* Move to: (.+)$', re.M)
@@ -29,8 +30,11 @@ def deny(root, message, detail=''):
 
 def main():
     root = project_root()
-    if not os.path.isfile(os.path.join(root, '.hoard-pipeline', 'ACTIVE')):
-        return
+    try:
+        if not active(root):
+            return
+    except (ValueError, OSError) as error:
+        deny(root, str(error))
     try:
         ti = json.load(sys.stdin).get('tool_input', {}) or {}
         if not isinstance(ti, dict):

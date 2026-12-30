@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import sys
 
+from session_policy import active
 from path_policy import PathPolicy, PolicyError, is_frozen, project_root
 
 
@@ -19,11 +20,12 @@ def git(root, *args):
     return result.stdout
 
 
-def check(root):
+def check(root, *, include_head=False):
     root = Path(root).resolve()
     top = Path(os.fsdecode(git(root, 'rev-parse', '--show-toplevel')).strip()).resolve()
     if top != root:
         raise ValueError('project root must be the Git worktree root')
+    active(root)  # Verify a live session before reading its baseline.
     policy = PathPolicy(str(root))
     pipeline = root / '.hoard-pipeline'
     # BASE remains the review/MR base. CORE_BASE freezes the one allowed mount
@@ -38,6 +40,9 @@ def check(root):
                  baseline + '^{commit}').decode('ascii').strip()
     # No rename collapsing: check both the deleted old name and new name.
     changed = git(root, 'diff', '--name-only', '--no-renames', '-z', commit, '--')
+    if include_head:
+        # A restored index and working tree must not legitimize a dirty mount commit.
+        changed += git(root, 'diff', '--name-only', '--no-renames', '-z', commit, 'HEAD', '--')
     # A different staged version can still be committed even when the working
     # file was restored to baseline. Verify the index independently as well.
     changed += git(root, 'diff', '--cached', '--name-only', '--no-renames', '-z', commit, '--')
