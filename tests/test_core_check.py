@@ -12,7 +12,7 @@ SCRIPT = Path(__file__).resolve().parents[1] / 'plugins/just-build-it/scripts/co
 
 def git(root, *args):
     return subprocess.run(['git', '-C', str(root), *args], check=True,
-                          capture_output=True, text=True).stdout.strip()
+                          capture_output=True, encoding='utf-8').stdout.strip()
 
 
 @pytest.fixture

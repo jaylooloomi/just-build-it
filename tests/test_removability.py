@@ -42,7 +42,7 @@ def run(root, command='exit 0', target='features/01-new', **extra):
     (root / '.hoard-pipeline/TEST_CMD').write_text(command, encoding='utf-8')
     return subprocess.run([sys.executable, SCRIPT, target], cwd=root,
                           env=dict(os.environ, CLAUDE_PROJECT_DIR=str(root), **extra),
-                          capture_output=True, text=True, timeout=30)
+                          capture_output=True, encoding='utf-8', timeout=30)
 
 
 def original_bytes(root):
@@ -131,7 +131,7 @@ def test_invalid_timeout_rejected_before_tests(project, timeout):
 def test_missing_test_command_fails_closed(project):
     result = subprocess.run([sys.executable, SCRIPT, 'features/01-new'], cwd=project,
                             env=dict(os.environ, CLAUDE_PROJECT_DIR=str(project)),
-                            capture_output=True, text=True, timeout=30)
+                            capture_output=True, encoding='utf-8', timeout=30)
     assert result.returncode == 2
     assert 'TEST_CMD' in result.stderr
     assert_cleaned(project)
@@ -201,7 +201,7 @@ def test_interrupt_preserves_original_and_cleans_worktree(project):
     (project / '.hoard-pipeline/TEST_CMD').write_text('sleep 30', encoding='utf-8')
     process = subprocess.Popen([sys.executable, SCRIPT, 'features/01-new'], cwd=project,
                                env=dict(os.environ, CLAUDE_PROJECT_DIR=str(project)),
-                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding='utf-8')
     try:
         end = time.monotonic() + 10
         log = project / '.hoard-pipeline/removability-01-new.log'
